@@ -93,12 +93,15 @@ assert.throws(
 console.log('[act 1] mutually exclusive threshold rejected at construction')
 
 
+// 每轮约 400 字的背景材料，让历史以可预期的速度增长（实测：不加时每轮只涨约 65 个估算 token）。
+const FILLER = '项目背景：这是一段用于撑大上下文的说明文字，内容本身不重要。'.repeat(14)
+
 // ---- act 2：token 阈值触发摘要 + 工具调用 + 意图识别 ----
 const a2 = new Agent({
   ...base,
   tools: [add],
   enableIntentRecognition: true,
-  context: { contextWindow: 8192, maxOutputTokens: 512, compaction: { thresholdTokens: 1500, retainTokens: 300 } },
+  context: { contextWindow: 8192, maxOutputTokens: 512, compaction: { thresholdTokens: 600, retainTokens: 150 } },
 })
 let compacted = 0
 let toolCalls = 0
@@ -106,7 +109,7 @@ a2.on('context.compacted', (ev) => { if (ev.changed) compacted++ })
 a2.on('context.compact_failed', (ev) => console.log('  [act 2] compaction failed:', ev.error))
 a2.on('tool.call', () => { toolCalls++ })
 for (let i = 1; i <= 6; i++) {
-  const reply = await a2.chat(`第 ${i} 轮：请用 add 工具计算 ${i * 11} + ${i * 7}，再用一句话复述结果并说明这是第几轮。`)
+  const reply = await a2.chat(`${FILLER}\n第 ${i} 轮：请用 add 工具计算 ${i * 11} + ${i * 7}，再用一句话复述结果并说明这是第几轮。`)
   assert.ok(typeof reply === 'string' && reply.length > 0, 'every round must produce a reply')
 }
 assert.ok(toolCalls >= 1, 'tool calls must still work alongside compaction')
@@ -139,7 +142,7 @@ const a4Trimmed = []
 a4.on('context.assembled', (ev) => a4Trimmed.push(ev.trimmed))
 // 12 轮 = 24 条消息，越过默认 SummarizingMemory 的 20 条阈值：旧的按条数摘要也必须关掉。
 for (let i = 1; i <= 12; i++) {
-  const reply = await a4.chat(`记住第 ${i} 条：${'这是一段填充文本。'.repeat(25)} 只回复"已记住 ${i}"。`)
+  const reply = await a4.chat(`记住第 ${i} 条：${FILLER}${FILLER} 只回复"已记住 ${i}"。`)
   assert.ok(typeof reply === 'string' && reply.length > 0, 'trimmed requests must still be answered')
 }
 assert.equal(a4Compacted, 0, 'compaction:false must never summarize')
@@ -152,13 +155,13 @@ console.log('[act 4] no summaries; trimmed rounds =', a4Trimmed.filter(Boolean).
 const a5 = new Agent({
   ...base,
   tools: [add],
-  context: { contextWindow: 8192, maxOutputTokens: 512, compaction: { thresholdTokens: 1200, retainTokens: 250 } },
+  context: { contextWindow: 8192, maxOutputTokens: 512, compaction: { thresholdTokens: 600, retainTokens: 150 } },
 })
 let a5Compacted = 0
 a5.on('context.compacted', (ev) => { if (ev.changed) a5Compacted++ })
 for (let i = 1; i <= 5; i++) {
   let text = ''
-  for await (const ev of a5.stream(`第 ${i} 轮（流式）：用 add 算 ${i} + ${i * 3}，并复述${'背景说明。'.repeat(15)}`)) {
+  for await (const ev of a5.stream(`${FILLER}\n第 ${i} 轮（流式）：用 add 算 ${i} + ${i * 3}，并用一句话复述结果。`)) {
     if (ev.type === 'delta') text += ev.content
   }
   assert.ok(text.length > 0, 'stream must yield text')
