@@ -121,6 +121,21 @@ if (!compactionOff && pressure >= thresholdTokens) → 尝试摘要压缩
 - 未配置时不发该字段，供应商用自己的默认值。
 - `outputTokenField` 只允许 `'max_tokens' | 'max_completion_tokens'`，其他值构造时抛错。
 
+### 4.3a 实现补充（整分支 review 后）
+
+- **压力 = 估算 + 锚差额**：有 usage 锚时加上 `max(0, anchor.totalTokens − anchor.estimatedAtAnchor)`，
+  补上 CJK 等场景下 `chars/4` 的系统性低估。锚只取主对话调用（`gen_ai.operation.name === 'agent.chat'`），
+  摘要 / 意图识别等 sidecar 调用不覆盖锚。
+- **退避**：摘要失败、空摘要、或压缩后压力仍不低于阈值，记一次无效尝试；同一 run 内超过 `maxRetries + 1` 次
+  不再调用摘要模型。新 run 与 `reset()` 清零。
+- **空摘要视为失败**，不写入。**收缩守卫**比较的是「新摘要」对「旧摘要 + 本批消息」。
+- **`compaction: false`** 时默认 `SummarizingMemory` 不带 summarizer，按条数触发的旧摘要也一并关闭。
+- **注册表不缓存**：每个 run 开始时重读窗口配置；注册表条目的 `maxOutputTokens` 作为默认预留（不发请求字段，
+  显式 `context.contextWindow` 时不采用）。
+- **plan_and_execute**：执行前做同样的压力判定，交给策略的历史按 `messageBudget` 裁剪。
+- **子 Agent**：只继承父级**显式**的 `tokenBudget`；同模型继承整份 `context`，换模型只继承与窗口无关的压缩字段
+  （`summarizationModel` / `maxRetries` / 比例），绝对 token 数不下传。
+
 ### 4.4 与既有机制的关系
 
 - `plan_and_execute` 下压缩照常工作；它不依赖 ReAct 轮边界（与 `AGENTS.md` 不变量 3 的 keep-alive / 注入机制无关）。
