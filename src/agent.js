@@ -411,10 +411,11 @@ export class Agent {
 
     // 上下文控制：窗口 → 预算 → 压缩策略。默认开启，非法配置在这里抛 RangeError。
     // 必须先于 memory 构造：默认 summarizer 读 compaction.summarizationModel。
-    this.context = resolveContextConfig(opts.context, {
-      provider: opts.provider,
-      model: opts.model,
-    })
+    this._contextOption = opts.context
+    this._contextTarget = { provider: opts.provider, model: opts.model }
+    this.context = resolveContextConfig(this._contextOption, this._contextTarget)
+    /** 本 run 内连续无效的压缩尝试数（退避用） */
+    this._compactionAttempts = 0
 
     // 记忆：默认使用 SummarizingMemory 自动压缩上下文，
     // 通过简单任务模型（未配置则回退主模型）生成摘要。
@@ -451,7 +452,8 @@ export class Agent {
       this.memory = new SummarizingMemory({
         threshold: opts.memoryOpts?.threshold ?? 20,
         keepRecent: opts.memoryOpts?.keepRecent ?? 5,
-        summarizer,
+        // compaction:false 是唯一的关闭开关：连按条数触发的旧摘要也一并关掉，只剩裁剪。
+        summarizer: this.context.compaction === false ? null : summarizer,
       })
     }
     this.memory.add({ role: 'system', content: this.systemPrompt })
@@ -461,10 +463,11 @@ export class Agent {
     this.knowledgeBase = opts.knowledgeBase ?? null
     // 裁剪目标 = 窗口 − 输出预留。显式 tokenBudget.totalTokens 仍然优先；
     // 未提供时补上默认比例划分，让裁剪在所有 Agent 上生效。
+    this._tokenBudgetOption = opts.tokenBudget ?? null
     this.tokenBudget = {
       ...defaultTokenBudget(),
-      ...(opts.tokenBudget ?? {}),
-      totalTokens: opts.tokenBudget?.totalTokens ?? this.context.messageBudget,
+      ...(this._tokenBudgetOption ?? {}),
+      totalTokens: this._tokenBudgetOption?.totalTokens ?? this.context.messageBudget,
     }
     /**
      * 上一次成功调用的真实用量锚点。信封（系统提示 + 工具集）没变时，
@@ -831,6 +834,7 @@ export class Agent {
   /** 清空对话历史，开始新会话 */
   reset() {
     this.memory.clear()
+    this._resetCompactionBackoff()
     this.memory.add({ role: 'system', content: this.systemPrompt })
     // 上一个会话的通知不该漏进新会话 —— memory 与 history 都清了，队列还留着的话，
     // 新会话跑到 round 1 就会把陈旧通知注入进去。
@@ -1205,6 +1209,9 @@ export class Agent {
     const input = ev?.['gen_ai.usage.input_tokens']
     const output = ev?.['gen_ai.usage.output_tokens']
     if (!Number.isFinite(input) || !Number.isFinite(output)) return
+    // 只锚主对话调用。摘要 / 意图识别等 sidecar 的用量与本次组装无关，
+    // 拿来当锚会让 tokenConfidence: 'usage' 报一个别的请求的数。
+    if (ev['gen_ai.operation.name'] !== 'agent.chat' || ev.agentId) return
     const snap = this._lastAssembly
     if (!snap) return
     this._tokenAnchor = {
@@ -1451,6 +1458,8 @@ export class Agent {
    * @returns {Promise<{ body: object, intent: import('./intent-recognizer.js').IntentResult, filteredTools: import('./tool.js').ToolDef[] }>}
    */
   async _runPipeline(userMessage, signal) {
+    // 新 run：重读窗口配置（注册表可能在构造后被注入），清零压缩退避。
+    this._refreshContext()
     // 1. 意图识别（sidecar）—— 带上对话历史，以便正确解析「继续」「上个结果」等引用。
     //    IntentRecognizer 会自动去重末尾重复的 userMessage 并截取最近 N 条。
     let intent = defaultIntentResult()
@@ -2681,7 +2690,7 @@ export class Agent {
   async _planAndExecuteChat(message, { signal } = {}) {
     const strategy = this._getPlanAndExecuteStrategy()
     // 在写入当前轮之前拿历史，传给 strategy 供 planner/synthesizer 使用（P1-2）
-    const history = await this._getHistory()
+    const history = await this._planHistory(message, signal)
     const telemetry = this._currentRun?.rootCtx ?? null
     const { content, plan, toolCallHistory } = await strategy.execute(message, { signal, history, telemetry })
     this._recordPlanArtifacts({ message, content, plan, toolCallHistory })
@@ -2693,7 +2702,7 @@ export class Agent {
 
   async *_planAndExecuteStream(message, { signal } = {}) {
     const strategy = this._getPlanAndExecuteStrategy({ useStreaming: true })
-    const history = await this._getHistory()
+    const history = await this._planHistory(message, signal)
     const telemetry = this._currentRun?.rootCtx ?? null
     let finalContent = ''
     let finalPlan = null
@@ -2717,6 +2726,38 @@ export class Agent {
     // 将最终结果写入 memory 以保持对话连续性（对齐 _planAndExecuteChat）
     this.memory.add({ role: 'user', content: message })
     this.memory.add({ role: 'assistant', content: finalContent })
+  }
+
+  /**
+   * plan_and_execute 的上下文控制：压力判定（必要时摘要）后，把交给策略的历史
+   * 裁到 messageBudget。本轮用户消息此时还没写入 memory，因此单独计入压力。
+   */
+  async _planHistory(message, signal) {
+    this._refreshContext()
+    const isSummary = m => m.role === 'system' && m._isSummary === true
+    const knowledge = this.knowledgeBase ? this.knowledgeBase.buildKnowledgePrompt() : ''
+    let history = await this._getHistory()
+    if (this.context.compaction) {
+      const projected = this._projectImages(history)
+      const compacted = await this._maybeCompactForPressure({
+        systemPrompt: this.systemPrompt,
+        summary: projected.filter(isSummary).map(m => m.content ?? '').join('\n\n'),
+        knowledge,
+        history: projected.filter(m => !isSummary(m)),
+        tools: this.tools,
+        userMessage: contentText(message),
+        signal,
+      })
+      if (compacted) history = await this._getHistory()
+    }
+    const fixed = estimatePressure({
+      systemPrompt: this.systemPrompt,
+      knowledge,
+      tools: this.tools,
+      userMessage: contentText(message),
+      imagePricing: this._imagePricing,
+    })
+    return new TokenBudgetPolicy(Math.max(0, this.context.messageBudget - fixed)).apply(history)
   }
 
   // ---- 辅助方法 ----
@@ -2757,13 +2798,15 @@ export class Agent {
   }
 
   /**
-   * 统一读取 memory 中的 messages，兼容同步/异步 getMessages。
-   * 避免把 Promise 直接塞进请求体（见 todo.md P0-1）。
-   * @returns {Promise<object[]>}
-   */
-  /**
    * 每轮构造请求体前的压力判定。超阈值时尝试 token 阈值压缩；
-   * 关闭压缩、未超阈值、或压缩失败都返回 false，由裁剪路径兜底。
+   * 关闭压缩、未超阈值、退避中、或压缩失败都返回 false，由裁剪路径兜底。
+   *
+   * 压力 = 启发式估算，再按 usage 锚补上「估算偏低」的差额（CJK 下 chars/4 会低估数倍，
+   * 只看估算的话供应商会先报超窗）。
+   *
+   * 退避：失败、或压缩后压力仍不低于阈值，记一次无效尝试；同一个 run 内超过
+   * `maxRetries + 1` 次就不再调摘要模型（否则压力居高不下时每轮都烧一次 sidecar）。
+   * 新的 run 与 `reset()` 清零。
    *
    * @param {object} parts - 形状与 `estimatePressure` 一致
    * @param {AbortSignal} [parts.signal]
@@ -2780,7 +2823,7 @@ export class Agent {
   } = {}) {
     const compaction = this.context?.compaction
     if (!compaction) return false
-    const pressure = estimatePressure({
+    const pressure = this._anchoredPressure(estimatePressure({
       systemPrompt,
       summary,
       knowledge,
@@ -2788,23 +2831,37 @@ export class Agent {
       tools,
       userMessage,
       imagePricing: this._imagePricing,
-    })
+    }))
     if (pressure < compaction.thresholdTokens) return false
     if (typeof this.memory?.compactForPressure !== 'function') return false
+    if (this._compactionAttempts > compaction.maxRetries) return false
     try {
       const changed = await this.memory.compactForPressure({
         retainTokens: compaction.retainTokens,
         signal,
       })
+      // 压缩后重估：看的是真正会发出去的消息（摘要已合并进 system）。
+      const after = changed
+        ? this._anchoredPressure(estimatePressure({
+          knowledge,
+          tools,
+          history: this._projectImages(await this._getMessages()),
+          imagePricing: this._imagePricing,
+        }))
+        : pressure
+      if (changed && after < compaction.thresholdTokens) this._compactionAttempts = 0
+      else this._compactionAttempts++
       this._safeEmit('context.compacted', {
         traceId: this._currentRun?.traceId,
         pressure,
+        pressureAfter: after,
         thresholdTokens: compaction.thresholdTokens,
         retainTokens: compaction.retainTokens,
         changed,
       })
       return changed
     } catch (error) {
+      this._compactionAttempts++
       this._safeEmit('context.compact_failed', {
         traceId: this._currentRun?.traceId,
         pressure,
@@ -2814,6 +2871,37 @@ export class Agent {
     }
   }
 
+  /** 按 usage 锚补上估算偏低的差额；没有锚、或估算偏高时原样返回。 */
+  _anchoredPressure(estimated) {
+    const anchor = this._tokenAnchor
+    if (!anchor) return estimated
+    return estimated + Math.max(0, anchor.totalTokens - anchor.estimatedAtAnchor)
+  }
+
+  /** 新 run / reset 时清零压缩退避。 */
+  _resetCompactionBackoff() {
+    this._compactionAttempts = 0
+  }
+
+  /**
+   * run 开始时重读上下文配置：构造后 `registerModel()` / `setDefaultContextWindow()`
+   * 注入的窗口在下一次 run 生效（spec §3.2：注册表不缓存）。
+   */
+  _refreshContext() {
+    this.context = resolveContextConfig(this._contextOption, this._contextTarget)
+    this.tokenBudget = {
+      ...defaultTokenBudget(),
+      ...(this._tokenBudgetOption ?? {}),
+      totalTokens: this._tokenBudgetOption?.totalTokens ?? this.context.messageBudget,
+    }
+    this._resetCompactionBackoff()
+  }
+
+  /**
+   * 统一读取 memory 中的 messages，兼容同步/异步 getMessages。
+   * 避免把 Promise 直接塞进请求体（见 todo.md P0-1）。
+   * @returns {Promise<object[]>}
+   */
   async _getMessages() {
     if (typeof this.memory.getMessages !== 'function') return []
     return await this.memory.getMessages()

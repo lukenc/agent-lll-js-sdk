@@ -131,15 +131,19 @@ console.log('[act 3] default request carries no max_tokens')
 
 // ---- act 4：compaction:false 只裁剪，不摘要 ----
 const a4 = new Agent({ ...base, context: { contextWindow: 1500, maxOutputTokens: 200, compaction: false } })
+let a4Summarize = 0
+a4.on('llm.call', (ev) => { if (ev['gen_ai.operation.name'] === 'agent.summarize') a4Summarize++ })
 let a4Compacted = 0
 a4.on('context.compacted', () => { a4Compacted++ })
 const a4Trimmed = []
 a4.on('context.assembled', (ev) => a4Trimmed.push(ev.trimmed))
-for (let i = 1; i <= 4; i++) {
+// 12 轮 = 24 条消息，越过默认 SummarizingMemory 的 20 条阈值：旧的按条数摘要也必须关掉。
+for (let i = 1; i <= 12; i++) {
   const reply = await a4.chat(`记住第 ${i} 条：${'这是一段填充文本。'.repeat(25)} 只回复"已记住 ${i}"。`)
   assert.ok(typeof reply === 'string' && reply.length > 0, 'trimmed requests must still be answered')
 }
 assert.equal(a4Compacted, 0, 'compaction:false must never summarize')
+assert.equal(a4Summarize, 0, 'no summarizer call of any kind when compaction is off')
 assert.equal(a4.memory.lastSummary, null)
 assert.ok(a4Trimmed.includes(true), 'over-window history must be trimmed')
 console.log('[act 4] no summaries; trimmed rounds =', a4Trimmed.filter(Boolean).length)

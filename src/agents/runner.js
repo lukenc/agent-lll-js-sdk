@@ -266,6 +266,40 @@ function makeAbortError(reason) {
 }
 
 export class SubagentRunner {
+  /**
+   * 子 Agent 继承的上下文配置。
+   *
+   * - `tokenBudget`：只传父级**显式**给的那份。父级默认的 totalTokens 是按父模型窗口
+   *   算的 messageBudget，钉给子级会让小窗口子模型按大窗口裁剪。
+   * - `context`：子级与父级同一模型时原样继承（自部署模型的显式窗口必须跟过去）；
+   *   换了模型只继承压缩策略，窗口与预留交给子模型自己的注册表条目。
+   * 不是真 Agent 的父级（测试替身）没有这两个字段，退回旧行为：原样传 tokenBudget。
+   *
+   * @param {object} parent
+   * @param {string} childModel
+   * @returns {{ tokenBudget?: object, context?: object|false }}
+   */
+  static inheritContextOptions(parent, childModel) {
+    if (!('_tokenBudgetOption' in parent)) return { tokenBudget: parent.tokenBudget }
+    const out = {}
+    if (parent._tokenBudgetOption) out.tokenBudget = parent._tokenBudgetOption
+    const ctx = parent._contextOption
+    if (ctx === undefined) return out
+    if (childModel === parent.model || ctx === false) {
+      out.context = ctx
+    } else {
+      // 绝对 token 数是按父模型窗口定的，换模型后可能超出子级预算、让子 Agent 构造即抛；
+      // 只带比例与模型无关的字段。
+      const compaction = ctx.compaction
+      if (compaction === false) out.context = { compaction: false }
+      else if (compaction && typeof compaction === 'object') {
+        const { thresholdTokens: _t, retainTokens: _r, ...relative } = compaction
+        out.context = { compaction: relative }
+      }
+    }
+    return out
+  }
+
   constructor({
     parent, registry, artifacts, sharedHistory, aliases, opts = {}, emit = () => {},
     createAgent = async (options) => {
@@ -333,7 +367,7 @@ export class SubagentRunner {
       temperature: type.temperature,
       enableIntentRecognition: type.enableIntentRecognition,
       knowledgeBase: parent.knowledgeBase,
-      tokenBudget: parent.tokenBudget,
+      ...SubagentRunner.inheritContextOptions(parent, handle.model.model),
       validateStreamCompletion: parent.validateStreamCompletion,
       // 视觉能力跟着解析出的模型走（别名表里的 vision）；图片上限沿用父级。
       vision: handle.model.vision === true,

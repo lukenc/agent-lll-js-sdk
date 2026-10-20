@@ -256,8 +256,10 @@ export class SummarizingMemory extends RuntimeBackedMemory {
     if (cutIndex <= 0) return false
 
     const toSummarize = candidates.slice(0, cutIndex)
+    // 新摘要替换的是「旧摘要 + 这批消息」：投影只保留最新一条摘要。
     const removedTokens = toSummarize
       .reduce((sum, event) => sum + estimateMessageTokens(event.message), 0)
+      + (this.lastSummary ? estimateMessageTokens({ role: 'system', content: this.lastSummary }) : 0)
     const prevBlock = this.lastSummary
       ? `[Previous summary]\n${this.lastSummary}\n\n[New messages]\n`
       : ''
@@ -269,6 +271,10 @@ export class SummarizingMemory extends RuntimeBackedMemory {
       if (!this.summarizer) throw new Error('SummarizingMemory: no summarizer configured')
       const summary = await this.summarizer(text, this._summaryCtx ?? null)
       signal?.throwIfAborted()
+      // 空摘要只有结构开销，必然「更小」—— 不拦住就会把被覆盖的历史永久抹掉。
+      if (typeof summary !== 'string' || summary.trim() === '') {
+        throw new Error('SummarizingMemory: summarizer returned an empty summary')
+      }
       const summaryTokens = estimateMessageTokens({ role: 'system', content: summary })
       if (summaryTokens >= removedTokens) {
         throw new Error(

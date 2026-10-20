@@ -79,8 +79,11 @@ export function resolveContextConfig(context, { provider, model } = {}) {
 
   const explicitReserve = configured.maxOutputTokens
   if (explicitReserve !== undefined) assertNonNegativeInteger('context.maxOutputTokens', explicitReserve)
+  // 预留来源：显式配置 → 注册表声明 → min(8192, 窗口 10%)。只有显式配置才会发请求字段。
   const maxOutputTokens = explicitReserve
-    ?? Math.min(DEFAULT_RESERVE_CAP, Math.floor(contextWindow * DEFAULT_RESERVE_RATIO))
+    ?? (info.maxOutputTokens !== undefined && configured.contextWindow === undefined
+      ? Math.min(info.maxOutputTokens, contextWindow)
+      : Math.min(DEFAULT_RESERVE_CAP, Math.floor(contextWindow * DEFAULT_RESERVE_RATIO)))
   if (maxOutputTokens > contextWindow) {
     throw new RangeError(
       `context.maxOutputTokens (${maxOutputTokens}) cannot exceed contextWindow (${contextWindow})`,
