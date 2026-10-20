@@ -106,3 +106,14 @@ export {
   UnsupportedContentError,
   InvalidContentError,
 } from './content/index.js'
+
+// 上下文控制：窗口注册表与预算推导
+export {
+  registerModel,
+  registerModels,
+  unregisterModel,
+  getModelInfo,
+  setDefaultContextWindow,
+  getDefaultContextWindow,
+} from './model-registry.js'
+export { resolveContextConfig, estimatePressure } from './context-window.js'

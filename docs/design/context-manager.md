@@ -96,6 +96,13 @@ Token accounting 的行为契约由**测试**钉住（见文末"相关测试"）
 
 ---
 
+## 上下文控制（窗口 / 压缩 / 输出预留）
+
+窗口注册表、压缩阈值与输出预留的完整设计见 [context-control.md](context-control.md)。
+本文件只描述组装与计价；压缩触发与窗口预算由 `context-window.js` 与 `model-registry.js` 承担。
+
+第 4 节"已知限制"第 1 条在 `context` 默认开启后不再成立：首轮总是经过 `ContextManager`。
+
 ## 5. 相关测试
 
 - `token-accounting.test.js` — 结构化开销计价（9-token 校准锚、`tool_calls`、`tool` 结果、真实 schema 计价）、

@@ -16,7 +16,7 @@
 | [subagents-wiring.md](subagents-wiring.md) | `agent.js` 侧接线：注入队列与 idle 投递、keep-alive 唤醒预算、`ask_user` 包装、生命周期；含 demo 侧两个易踩点 |
 | [spill.md](spill.md) | 工具输出限界：`TextRetainer`/`ItemRetainer`、三种 `SpillStore`、spill policy、`spill_read`/`spill_search` |
 | [multimodal.md](multimodal.md) | 图片输入：content parts 形状、入口校验、出站投影（量子卸载 + tool 图拆分）、图片计价、文本投影 |
-| [context-control.md](context-control.md) | 上下文控制（设计稿，待实现）：窗口注册表、压缩阈值（百分比 / 绝对值）、关闭压缩后的裁剪、输出预留 |
+| [context-control.md](context-control.md) | 上下文控制：窗口注册表、压缩阈值（百分比 / 绝对值）、关闭压缩后的裁剪、输出预留 |
 
 相关但独立的文档：
 

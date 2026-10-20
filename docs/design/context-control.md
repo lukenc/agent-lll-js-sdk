@@ -1,6 +1,6 @@
 # 上下文控制设计（窗口 / 压缩时机 / 关闭压缩 / 输出预留）
 
-> 状态：已与使用方讨论定稿，待实现计划。
+> 状态：已实现（分支 `feat/context-control`）。
 > 相关：[`context-manager.md`](../../design/context-manager.md) · [`improvements.md`](../../../improvements.md) 的 M-15 / F-E4
 
 ## 1. 目标
@@ -93,11 +93,12 @@ retainTokens    = floor(messageBudget × retainRatio)
 每轮构造请求体**之前**（`agent.js` ReAct 循环内、`_runPipeline` / `_buildSimpleBody` 之上）执行一次：
 
 ```
-pressure = assemblePrompt 得到的总量（system + knowledge + history + tools）+ 本轮输入
+pressure = system（含摘要）+ knowledge + history + tools
+          （本轮用户消息进入管线前已写入 memory，算在 history 里，不再单独计入）
 if (!compactionOff && pressure >= thresholdTokens) → 尝试摘要压缩
 ```
 
-- 第 1 轮之后优先使用现有 usage 锚（`tokenConfidence` 语义不变）。
+- 第 2 轮起的判定在 `_buildSimpleBody` 内完成（同步与流式循环共用），估算的是真正要发出的消息。
 - 摘要复用现有 `SummarizingMemory.summarizer` 路径（sidecar LLM），不新增第二条调用链。
 - 摘要结果必须使 `pressure` 严格下降；否则视为失败（不写入摘要，不做替换）。
 
