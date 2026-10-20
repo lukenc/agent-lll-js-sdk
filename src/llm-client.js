@@ -60,6 +60,7 @@ function _buildLlmCallPayload({
   const payload = {
     'gen_ai.system': _providerFromUrl(url),
     'gen_ai.request.model': body?.model ?? null,
+    'gen_ai.request.max_tokens': body?.max_tokens ?? body?.max_completion_tokens ?? null,
     'gen_ai.response.model': responseModel ?? null,
     'gen_ai.response.finish_reasons': finishReasons ?? [],
     'gen_ai.usage.input_tokens': u.input_tokens,

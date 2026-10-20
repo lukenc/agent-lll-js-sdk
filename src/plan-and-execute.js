@@ -153,6 +153,8 @@ export class PlanAndExecuteStrategy {
     this.synthesisTimeoutMs = opts.synthesisTimeoutMs ?? DEFAULTS.synthesisTimeoutMs
     this.useStreaming = opts.useStreaming ?? false
     this.validateStreamCompletion = opts.validateStreamCompletion ?? true
+    /** @type {{ field: string, value: number }|null} 显式配置的输出上限；null = 不发该字段 */
+    this.outputTokens = opts.outputTokens ?? null
 
     // 回调 —— 统一经 safeCallback 包裹：应用侧回调抛异常（或异步 reject）
     // 不得打断 plan/step 主流程（与 Agent._safeHook 同一约定）。
@@ -378,6 +380,7 @@ export class PlanAndExecuteStrategy {
    * `childContext` 返回 `null`，llm-client 自动降级为 no-op。
    */
   async _callLlm(body, signal, operationName) {
+    if (this.outputTokens) body = { ...body, [this.outputTokens.field]: this.outputTokens.value }
     const ctx = childContext(this._rootCtx ?? null, operationName)
     const telemetry = ctx ? { ctx } : undefined
     if (this.useStreaming) {

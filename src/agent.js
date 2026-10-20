@@ -32,7 +32,9 @@ import { SlidingWindowMemory, SummarizingMemory } from './memory.js'
 import { resolveProviderUrl } from './providers.js'
 import { IntentRecognizer, defaultIntentResult } from './intent-recognizer.js'
 import { ToolFilter, registerBaseTool, unregisterBaseTool, INITIAL_BASE_TOOLS } from './tool-filter.js'
-import { ContextManager, defaultTokenBudget } from './context-manager.js'
+import { ContextManager, defaultTokenBudget, estimateToolsTokens } from './context-manager.js'
+import { TokenBudgetPolicy } from './memory-policy.js'
+import { resolveContextConfig, estimatePressure } from './context-window.js'
 import { PlanAndExecuteStrategy } from './plan-and-execute.js'
 import { TelemetryBus, newTraceId, newSpanId, utf8ByteLength, childContext } from './telemetry.js'
 import { createMCPClient } from './mcp/index.js'
@@ -407,6 +409,13 @@ export class Agent {
       ...(opts.unknownImageTokens !== undefined ? { unknownTokens: opts.unknownImageTokens } : {}),
     })
 
+    // 上下文控制：窗口 → 预算 → 压缩策略。默认开启，非法配置在这里抛 RangeError。
+    // 必须先于 memory 构造：默认 summarizer 读 compaction.summarizationModel。
+    this.context = resolveContextConfig(opts.context, {
+      provider: opts.provider,
+      model: opts.model,
+    })
+
     // 记忆：默认使用 SummarizingMemory 自动压缩上下文，
     // 通过简单任务模型（未配置则回退主模型）生成摘要。
     if (opts.memory) {
@@ -414,7 +423,7 @@ export class Agent {
     } else {
       const agentUrl = this.simpleUrl
       const agentApiKey = this.simpleApiKey
-      const agentModel = this.simpleModel
+      const agentModel = this.context.compaction?.summarizationModel ?? this.simpleModel
       // Default summarizer — closes over `this` (the Agent) so it can read
       // the current run's root TelemetryContext at call time. When no run
       // is in flight (`_currentRun == null`), `childContext(null, ...)`
@@ -450,7 +459,13 @@ export class Agent {
     // ---- Runtime 组件 ----
     this.enableIntentRecognition = opts.enableIntentRecognition ?? false
     this.knowledgeBase = opts.knowledgeBase ?? null
-    this.tokenBudget = opts.tokenBudget ?? null
+    // 裁剪目标 = 窗口 − 输出预留。显式 tokenBudget.totalTokens 仍然优先；
+    // 未提供时补上默认比例划分，让裁剪在所有 Agent 上生效。
+    this.tokenBudget = {
+      ...defaultTokenBudget(),
+      ...(opts.tokenBudget ?? {}),
+      totalTokens: opts.tokenBudget?.totalTokens ?? this.context.messageBudget,
+    }
     /**
      * 上一次成功调用的真实用量锚点。信封（系统提示 + 工具集）没变时，
      * 下一轮的请求压力从它出发算增量，而不是全量估算。
@@ -1464,6 +1479,24 @@ export class Agent {
     // 2. 工具过滤
     const filteredTools = this.toolFilter.filter(intent, this.tools)
 
+    // 2.5 上下文压缩：压力超过阈值时先摘要把压力降下来，再组装。
+    if (this.context?.compaction) {
+      const compactionHistory = this._projectImages(await this._getHistory())
+      const summaryTexts = compactionHistory
+        .filter(m => m.role === 'system' && m._isSummary === true)
+        .map(m => m.content ?? '')
+        .join('\n\n')
+      await this._maybeCompactForPressure({
+        systemPrompt: this.systemPrompt,
+        summary: summaryTexts,
+        knowledge: this.knowledgeBase ? this.knowledgeBase.buildKnowledgePrompt() : '',
+        history: compactionHistory.filter(m => !(m.role === 'system' && m._isSummary === true)),
+        tools: filteredTools,
+        // 本轮用户消息在进入管线前已写入 memory（含在 history 里），不再单独计入。
+        signal,
+      })
+    }
+
     // 3. 上下文组装（如果配置了 tokenBudget 或 knowledgeBase）
     if (this.tokenBudget || this.knowledgeBase) {
       // 投影 A 必须先于计价：被卸载的图若仍按图计价，预算会误判超限、裁掉不该裁的文本历史。
@@ -1508,6 +1541,9 @@ export class Agent {
           model: this.model,
           messages: toWireMessages(this._withSubagentTypesNote(this._withSkillListingNote(this._withUnavailableToolsNote(assembled.messages)))),
           temperature: this.temperature,
+          ...(this.context.sendMaxTokens
+            ? { [this.context.outputTokenField]: this.context.maxOutputTokens }
+            : {}),
           ...(assembled.tools ? { tools: assembled.tools } : {}),
         },
         intent,
@@ -2284,10 +2320,10 @@ export class Agent {
           roundTools = this._deriveRoundTools()
           toolMap = Object.fromEntries(roundTools.map(t => [t.name, t]))
           derivedGeneration = this._toolsGeneration
-          body = (await this._buildSimpleBody(roundTools)).body
+          body = (await this._buildSimpleBody(roundTools, { signal })).body
         } else {
           // 未变更 → 复用上一轮快照。
-          body = (await this._buildSimpleBody(roundTools)).body
+          body = (await this._buildSimpleBody(roundTools, { signal })).body
         }
 
         const response = await syncChat({ url: this.url, apiKey: this.apiKey, body, signal, telemetry })
@@ -2482,10 +2518,10 @@ export class Agent {
           roundTools = this._deriveRoundTools()
           toolMap = Object.fromEntries(roundTools.map(t => [t.name, t]))
           derivedGeneration = this._toolsGeneration
-          body = (await this._buildSimpleBody(roundTools)).body
+          body = (await this._buildSimpleBody(roundTools, { signal })).body
           intent = defaultIntentResult()
         } else {
-          body = (await this._buildSimpleBody(roundTools)).body
+          body = (await this._buildSimpleBody(roundTools, { signal })).body
           intent = defaultIntentResult()
         }
 
@@ -2633,6 +2669,10 @@ export class Agent {
       // received this, so `validateStreamCompletion: false` was silently
       // ignored under this strategy.
       validateStreamCompletion: this.validateStreamCompletion,
+      // 显式配置的输出上限同样作用于 planner / step / synthesizer 的每次调用。
+      outputTokens: this.context.sendMaxTokens
+        ? { field: this.context.outputTokenField, value: this.context.maxOutputTokens }
+        : null,
       ...this.planAndExecuteOpts,
       ...extraCallbacks,
     })
@@ -2721,6 +2761,59 @@ export class Agent {
    * 避免把 Promise 直接塞进请求体（见 todo.md P0-1）。
    * @returns {Promise<object[]>}
    */
+  /**
+   * 每轮构造请求体前的压力判定。超阈值时尝试 token 阈值压缩；
+   * 关闭压缩、未超阈值、或压缩失败都返回 false，由裁剪路径兜底。
+   *
+   * @param {object} parts - 形状与 `estimatePressure` 一致
+   * @param {AbortSignal} [parts.signal]
+   * @returns {Promise<boolean>} true = 本轮真的写入了新摘要
+   */
+  async _maybeCompactForPressure({
+    systemPrompt = '',
+    summary = '',
+    knowledge = '',
+    history = [],
+    tools = [],
+    userMessage = '',
+    signal,
+  } = {}) {
+    const compaction = this.context?.compaction
+    if (!compaction) return false
+    const pressure = estimatePressure({
+      systemPrompt,
+      summary,
+      knowledge,
+      history,
+      tools,
+      userMessage,
+      imagePricing: this._imagePricing,
+    })
+    if (pressure < compaction.thresholdTokens) return false
+    if (typeof this.memory?.compactForPressure !== 'function') return false
+    try {
+      const changed = await this.memory.compactForPressure({
+        retainTokens: compaction.retainTokens,
+        signal,
+      })
+      this._safeEmit('context.compacted', {
+        traceId: this._currentRun?.traceId,
+        pressure,
+        thresholdTokens: compaction.thresholdTokens,
+        retainTokens: compaction.retainTokens,
+        changed,
+      })
+      return changed
+    } catch (error) {
+      this._safeEmit('context.compact_failed', {
+        traceId: this._currentRun?.traceId,
+        pressure,
+        error: error instanceof Error ? error.message : String(error),
+      })
+      return false
+    }
+  }
+
   async _getMessages() {
     if (typeof this.memory.getMessages !== 'function') return []
     return await this.memory.getMessages()
@@ -2912,17 +3005,31 @@ export class Agent {
     return out
   }
 
-  async _buildSimpleBody(tools = this.tools) {
-    const messages = toWireMessages(this._withSubagentTypesNote(this._withSkillListingNote(this._withUnavailableToolsNote(this._projectImages(await this._getMessages())))))
+  async _buildSimpleBody(tools = this.tools, { signal } = {}) {
+    let history = this._projectImages(await this._getMessages())
+    // 第 2 轮起的压力判定：估算的是真正要发出的消息（含合并进 system 的摘要）。
+    // 写入了新摘要就重读一次，让本轮请求用上它。
+    if (this.context.compaction && await this._maybeCompactForPressure({ history, tools, signal })) {
+      history = this._projectImages(await this._getMessages())
+    }
+    // 裁到 messageBudget − 工具 schema；TokenBudgetPolicy 保底保留最近一条、不拆 tool 配对。
+    // 关闭压缩或摘要失败时，这是请求不超窗的唯一保证。
+    const budget = Math.max(0, this.context.messageBudget - estimateToolsTokens(tools))
+    history = new TokenBudgetPolicy(budget).apply(history)
+    const messages = toWireMessages(this._withSubagentTypesNote(this._withSkillListingNote(this._withUnavailableToolsNote(history))))
     const openaiTools = tools.length > 0 ? formatToolsForOpenAI(tools) : undefined
     return {
       body: {
         model: this.model,
         messages,
         temperature: this.temperature,
+        ...(this.context.sendMaxTokens
+          ? { [this.context.outputTokenField]: this.context.maxOutputTokens }
+          : {}),
         ...(openaiTools ? { tools: openaiTools } : {}),
       },
       intent: defaultIntentResult(),
     }
   }
+
 }
