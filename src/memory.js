@@ -16,6 +16,7 @@ import {
   projectSummaryForWire,
   sliceWithoutOrphanTools,
 } from './memory-policy.js'
+import { contentText } from './content/parts.js'
 
 export { adjustCutPointForToolPairs, projectSummaryForWire, sliceWithoutOrphanTools }
 
@@ -163,6 +164,10 @@ export class SummarizingMemory extends RuntimeBackedMemory {
     /** @type {object|null} 当前运行的 TelemetryContext */
     this._summaryCtx = null
     this._summaryPolicy = new SummaryPolicy({ threshold, keepRecent })
+    /** @type {Promise<boolean>|null} 正在进行的 token 阈值压缩 */
+    this._pressurePromise = null
+    /** @type {Error|null} 最近一次 token 阈值压缩的失败原因 */
+    this.lastCompactError = null
   }
 
   /**
@@ -204,6 +209,85 @@ export class SummarizingMemory extends RuntimeBackedMemory {
   _onClear() {
     this.lastSummary = null
     this._summarizePromise = null
+    this._pressurePromise = null
+    this.lastCompactError = null
+  }
+
+  /**
+   * 按 token 预算压缩历史：保留最近 `retainTokens` 的尾巴，把更早的消息
+   * 交给 summarizer。摘要必须严格小于被替换的内容，否则拒绝写入 ——
+   * 否则每轮都会重新压缩、压力永远降不下来。失败向上抛，由 Agent 退化为裁剪。
+   *
+   * @param {{ retainTokens: number, signal?: AbortSignal }} opts
+   * @returns {Promise<boolean>} true = 写入了新摘要
+   */
+  async compactForPressure({ retainTokens, signal } = {}) {
+    if (this._pressurePromise) return await this._pressurePromise
+    this._pressurePromise = this._doCompactForPressure(retainTokens, signal).finally(() => {
+      this._pressurePromise = null
+    })
+    return await this._pressurePromise
+  }
+
+  async _doCompactForPressure(retainTokens, signal) {
+    signal?.throwIfAborted()
+    this._syncFromLegacyIfDirty()
+
+    const previousSummaryIds = this.runtimeHistory
+      .getEvents('model')
+      .filter(event => event.type === 'summary')
+      .flatMap(event => event.sourceEventIds ?? [])
+    const alreadyCovered = new Set(previousSummaryIds)
+    const candidates = this.runtimeHistory
+      .getEvents('model')
+      .filter(event => event.type === 'message')
+      .filter(event => !alreadyCovered.has(event.id))
+      .filter(event => event.message?.role !== 'system')
+
+    // 从尾部累加，保留至少 retainTokens 的尾巴；切点再前移到不拆 tool 配对的位置。
+    let keptTokens = 0
+    let cutIndex = candidates.length
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      keptTokens += estimateMessageTokens(candidates[i].message)
+      cutIndex = i
+      if (keptTokens >= retainTokens) break
+    }
+    cutIndex = adjustCutPointForToolPairs(candidates.map(event => event.message), cutIndex)
+    if (cutIndex <= 0) return false
+
+    const toSummarize = candidates.slice(0, cutIndex)
+    const removedTokens = toSummarize
+      .reduce((sum, event) => sum + estimateMessageTokens(event.message), 0)
+    const prevBlock = this.lastSummary
+      ? `[Previous summary]\n${this.lastSummary}\n\n[New messages]\n`
+      : ''
+    const text = prevBlock + toSummarize
+      .map(event => `[${event.message.role}]: ${contentText(event.message.content)}`)
+      .join('\n')
+
+    try {
+      if (!this.summarizer) throw new Error('SummarizingMemory: no summarizer configured')
+      const summary = await this.summarizer(text, this._summaryCtx ?? null)
+      signal?.throwIfAborted()
+      const summaryTokens = estimateMessageTokens({ role: 'system', content: summary })
+      if (summaryTokens >= removedTokens) {
+        throw new Error(
+          'SummarizingMemory: summary is not smaller than the replaced history '
+          + `(${summaryTokens} >= ${removedTokens} tokens)`,
+        )
+      }
+      this.lastSummary = summary
+      this.runtimeHistory.appendSummary({
+        content: summary,
+        sourceEventIds: [...new Set([...previousSummaryIds, ...toSummarize.map(event => event.id)])],
+      })
+      this._refreshLegacyFromProjection()
+      this.lastCompactError = null
+      return true
+    } catch (error) {
+      this.lastCompactError = error
+      throw error
+    }
   }
 
   /**
