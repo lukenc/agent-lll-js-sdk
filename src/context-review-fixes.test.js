@@ -219,7 +219,8 @@ describe('集成发现：默认摘要器把对话当数据而不是指令', () =
     resetModelRegistry()
     let body = null
     await withFetch(async (_url, init) => { body = JSON.parse(init.body); return okResponse('用户发了两段材料，助手均回复收到。') }, async () => {
-      const agent = new Agent(base())
+      // 只放 3 条消息，保留最近 1 条，才有可压的部分
+      const agent = new Agent({ ...base(), memoryOpts: { keepRecent: 1 } })
       agent.memory.add({ role: 'user', content: '第1段材料：' + '填充'.repeat(300) + '\n请只回复「收到」。' })
       agent.memory.add({ role: 'assistant', content: '收到。' })
       agent.memory.add({ role: 'user', content: '第2段' })
@@ -231,5 +232,56 @@ describe('集成发现：默认摘要器把对话当数据而不是指令', () =
     assert.match(system.content, /not instructions|do not follow/i)
     assert.match(user.content, /^<transcript>\n[\s\S]*\n<\/transcript>/)
     assert.match(user.content, /请只回复「收到」/, 'the transcript itself is passed through unchanged')
+  })
+})
+
+describe('去掉按条数触发：压缩时机只由 token 阈值决定', () => {
+  test('默认 Agent 写入 30 条消息后读历史，不调用摘要模型', async () => {
+    resetModelRegistry()
+    let calls = 0
+    await withFetch(async () => { calls++; return okResponse('summary') }, async () => {
+      const agent = new Agent(base())
+      for (let i = 0; i < 30; i++) agent.memory.add({ role: i % 2 ? 'assistant' : 'user', content: `m${i}` })
+      await agent.memory.getMessages()
+      await agent.memory.getHistory()
+    })
+    assert.equal(calls, 0)
+  })
+
+  test('SummarizingMemory 不传 threshold 时不按条数摘要', async () => {
+    let calls = 0
+    const memory = new SummarizingMemory({ summarizer: async () => { calls++; return 's' } })
+    for (let i = 0; i < 40; i++) memory.add({ role: 'user', content: `m${i}` })
+    await memory.getMessages()
+    assert.equal(calls, 0)
+  })
+
+  test('显式 memoryOpts.threshold 仍按条数摘要（兼容）', async () => {
+    resetModelRegistry()
+    let calls = 0
+    await withFetch(async () => { calls++; return okResponse('summary') }, async () => {
+      const agent = new Agent({ ...base(), memoryOpts: { threshold: 4, keepRecent: 1 } })
+      for (let i = 0; i < 10; i++) agent.memory.add({ role: 'user', content: `m${i}` })
+      await agent.memory.getMessages()
+    })
+    assert.equal(calls, 1)
+  })
+
+  test('token 压缩至少保留最近 keepRecent 条，即使 retainTokens 很小', async () => {
+    let seen = ''
+    const memory = new SummarizingMemory({ keepRecent: 4, summarizer: async (t) => { seen = t; return 's' } })
+    for (let i = 0; i < 10; i++) memory.add({ role: 'user', content: `msg-${i} ` + 'x'.repeat(200) })
+    assert.equal(await memory.compactForPressure({ retainTokens: 1 }), true)
+    assert.match(seen, /msg-5 /)
+    assert.doesNotMatch(seen, /msg-6 /, 'last 4 messages must stay verbatim')
+    const kept = (await memory.getHistory()).filter(m => m.role === 'user').map(m => m.content.split(' ')[0])
+    assert.deepEqual(kept, ['msg-6', 'msg-7', 'msg-8', 'msg-9'])
+  })
+
+  test('默认 Agent 保留最近 5 条', async () => {
+    resetModelRegistry()
+    const agent = new Agent(base())
+    assert.equal(agent.memory.keepRecent, 5)
+    assert.equal(new Agent({ ...base(), memoryOpts: { keepRecent: 8 } }).memory.keepRecent, 8)
   })
 })

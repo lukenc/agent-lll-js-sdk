@@ -129,7 +129,11 @@ if (!compactionOff && pressure >= thresholdTokens) → 尝试摘要压缩
 - **退避**：摘要失败、空摘要、或压缩后压力仍不低于阈值，记一次无效尝试；同一 run 内超过 `maxRetries + 1` 次
   不再调用摘要模型。新 run 与 `reset()` 清零。
 - **空摘要视为失败**，不写入。**收缩守卫**比较的是「新摘要」对「旧摘要 + 本批消息」。
-- **`compaction: false`** 时默认 `SummarizingMemory` 不带 summarizer，按条数触发的旧摘要也一并关闭。
+- **按条数触发已移除**：默认 `SummarizingMemory` 的 `threshold` 为 `Infinity`，压缩时机只由 token 阈值决定。
+  显式传 `memoryOpts.threshold`（或 `new SummarizingMemory({ threshold })`）仍启用条数触发，作为兼容。
+- **保留最近 N 条**：`keepRecent`（默认 5，`memoryOpts.keepRecent` 可配）仍然生效 —— token 压缩的尾巴同时满足
+  「至少 `retainTokens`」与「至少 `keepRecent` 条」。
+- **`compaction: false`** 时默认 `SummarizingMemory` 不带 summarizer，不会发生任何摘要。
 - **注册表不缓存**：每个 run 开始时重读窗口配置；注册表条目的 `maxOutputTokens` 作为默认预留（不发请求字段，
   显式 `context.contextWindow` 时不采用）。
 - **plan_and_execute**：执行前做同样的压力判定，交给策略的历史按 `messageBudget` 裁剪。

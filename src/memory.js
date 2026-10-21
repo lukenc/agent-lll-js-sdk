@@ -148,11 +148,12 @@ export class SlidingWindowMemory extends RuntimeBackedMemory {
 export class SummarizingMemory extends RuntimeBackedMemory {
   /**
    * @param {object} opts
-   * @param {number} [opts.threshold=20] - 触发摘要的消息数阈值
-   * @param {number} [opts.keepRecent=5] - 摘要后保留的最近消息数
+   * @param {number} [opts.threshold=Infinity] - 按消息条数触发摘要的阈值。默认不按条数触发 ——
+   *   压缩时机由 Agent 的 `context.compaction`（token 阈值）决定；显式传数字才启用旧的条数触发（兼容用）。
+   * @param {number} [opts.keepRecent=5] - 摘要时至少原样保留的最近消息条数（条数触发与 token 压缩都遵守）
    * @param {((text: string) => Promise<string>) | ((text: string, ctx: object|null) => Promise<string>)} opts.summarizer - 摘要函数。
    */
-  constructor({ threshold = 20, keepRecent = 5, summarizer } = {}) {
+  constructor({ threshold = Infinity, keepRecent = 5, summarizer } = {}) {
     super()
     this.threshold = threshold
     this.keepRecent = keepRecent
@@ -252,6 +253,8 @@ export class SummarizingMemory extends RuntimeBackedMemory {
       cutIndex = i
       if (keptTokens >= retainTokens) break
     }
+    // 尾巴同时满足「至少 retainTokens」与「至少 keepRecent 条」。
+    cutIndex = Math.min(cutIndex, Math.max(0, candidates.length - this.keepRecent))
     cutIndex = adjustCutPointForToolPairs(candidates.map(event => event.message), cutIndex)
     if (cutIndex <= 0) return false
 

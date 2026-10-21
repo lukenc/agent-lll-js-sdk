@@ -239,8 +239,9 @@ export class Agent {
    * @param {import('./context-manager.js').TokenBudget} [opts.tokenBudget] - token 预算
    * @param {import('./memory.js').SlidingWindowMemory|import('./memory.js').SummarizingMemory} [opts.memory] - 自定义记忆实例
    * @param {object} [opts.memoryOpts] - 默认 SummarizingMemory 配置（仅在未传入 memory 时生效）
-   * @param {number} [opts.memoryOpts.threshold=20] - 触发摘要的消息数阈值
-   * @param {number} [opts.memoryOpts.keepRecent=5] - 摘要后保留的最近消息数
+   * @param {number} [opts.memoryOpts.threshold] - 兼容用，不推荐：显式传入才启用按消息条数触发的摘要。
+   *   默认不按条数触发，压缩时机由 `context.compaction` 的 token 阈值决定
+   * @param {number} [opts.memoryOpts.keepRecent=5] - 压缩时至少原样保留的最近消息条数
    * @param {'react'|'plan_and_execute'} [opts.strategy='react'] - 执行策略
    * @param {object} [opts.planAndExecuteOpts] - PlanAndExecute 策略配置
    * @param {object} [opts.hooks] - 生命周期钩子
@@ -452,7 +453,8 @@ export class Agent {
         return resp.choices?.[0]?.message?.content ?? ''
       }
       this.memory = new SummarizingMemory({
-        threshold: opts.memoryOpts?.threshold ?? 20,
+        // 不再按条数触发；只有显式 memoryOpts.threshold 才启用（兼容老配置）。
+        threshold: opts.memoryOpts?.threshold ?? Infinity,
         keepRecent: opts.memoryOpts?.keepRecent ?? 5,
         // compaction:false 是唯一的关闭开关：连按条数触发的旧摘要也一并关掉，只剩裁剪。
         summarizer: this.context.compaction === false ? null : summarizer,
