@@ -3,342 +3,448 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>lll-web-agent Demo</title>
+<title>lll-web-agent · 服务端 Agent</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@shoelace-style/shoelace@2.20.1/cdn/themes/light.css">
+<script type="module" src="https://cdn.jsdelivr.net/npm/@shoelace-style/shoelace@2.20.1/cdn/shoelace-autoloader.js"></script>
 <style>
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f5f5f5; height: 100vh; display: flex; flex-direction: column; }
-.header { background: #1a1a2e; color: #fff; padding: 16px 24px; display: flex; align-items: center; gap: 12px; }
-.header h1 { font-size: 18px; font-weight: 600; }
-.header .tag { background: #16213e; padding: 2px 8px; border-radius: 4px; font-size: 12px; color: #a0a0c0; }
-.header .mcp-badge {
-  background: #1e3a5f;
-  padding: 2px 10px;
-  border-radius: 10px;
-  font-size: 11px;
-  color: #9ccdff;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  font-family: 'SF Mono', Menlo, monospace;
+/* ===== 基础 =====
+   组件（抽屉、开关、单选、按钮、标签）来自 Shoelace；这里只管布局和消息流。
+   两个页面各自内联一份同样的样式 —— browser.html 是刻意的单文件页面。 */
+:root {
+  --bg: #f6f7f9;
+  --panel: #ffffff;
+  --line: #e6e8ec;
+  --line-soft: #f0f1f4;
+  --text: #1d2433;
+  --muted: #6b7385;
+  --faint: #9aa1b1;
+  --accent: var(--sl-color-primary-600);
+  --accent-soft: var(--sl-color-primary-50);
+  --mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, monospace;
+  --radius: 12px;
 }
-.header .mcp-badge.off { background: #2a2a3e; color: #666; }
-.header .mcp-badge.on { background: #1e4620; color: #a5d6a7; }
-.header .mcp-badge .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: inline-block; }
-.header .strategy-switch { margin-left: auto; display: flex; align-items: center; gap: 8px; font-size: 13px; }
-.header .strategy-switch select { padding: 4px 8px; border-radius: 4px; border: 1px solid #444; background: #16213e; color: #e0e0e0; font-size: 12px; cursor: pointer; }
-.header .strategy-label { color: #a0a0c0; font-size: 12px; }
-.header .telemetry-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #a0a0c0; cursor: pointer; user-select: none; }
-.header .telemetry-toggle input { cursor: pointer; }
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  font-family: var(--sl-font-sans), 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  background: var(--bg); color: var(--text);
+  display: flex; flex-direction: column; font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+}
+:not(:defined) { visibility: hidden; }
 
-/* 主体分两栏：左聊天 / 右遥测面板 */
-.main { flex: 1; display: flex; overflow: hidden; }
-.chat { flex: 1; overflow-y: auto; padding: 24px; display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+/* ===== 顶栏 ===== */
+.topbar {
+  height: 56px; flex: none; display: flex; align-items: center; gap: 16px;
+  padding: 0 16px 0 20px; background: var(--panel); border-bottom: 1px solid var(--line);
+}
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; letter-spacing: -.01em; }
+.brand .mark {
+  width: 26px; height: 26px; border-radius: 8px;
+  background: linear-gradient(135deg, var(--sl-color-primary-500), var(--sl-color-violet-500));
+  color: #fff; display: grid; place-items: center; font-size: 13px; font-weight: 700;
+}
+.nav { display: flex; gap: 2px; background: var(--line-soft); padding: 3px; border-radius: 9px; }
+.nav a {
+  padding: 5px 12px; border-radius: 7px; font-size: 13px; color: var(--muted); text-decoration: none;
+}
+.nav a.active { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px rgba(16,24,40,.08); font-weight: 500; }
+.topbar .spacer { flex: 1; }
+.topbar .tools { display: flex; align-items: center; gap: 6px; }
+.topbar sl-icon-button { font-size: 18px; color: var(--muted); }
 
-.msg { max-width: 80%; padding: 12px 16px; border-radius: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; font-size: 14px; }
-.msg.user { align-self: flex-end; background: #1a1a2e; color: #fff; border-bottom-right-radius: 4px; }
-.msg.assistant { align-self: flex-start; background: #fff; color: #333; border-bottom-left-radius: 4px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
-.msg.tool { align-self: flex-start; background: #e8f5e9; color: #2e7d32; font-size: 12px; font-family: monospace; border-radius: 8px; }
-.msg.error { align-self: center; background: #ffebee; color: #c62828; font-size: 13px; }
-.msg.plan { align-self: flex-start; background: #e3f2fd; color: #1565c0; font-size: 13px; border-radius: 8px; border-left: 3px solid #1565c0; }
-.msg.phase { align-self: center; background: #f3e5f5; color: #7b1fa2; font-size: 12px; border-radius: 16px; padding: 6px 16px; }
-.msg.step { align-self: flex-start; background: #fff8e1; color: #f57f17; font-size: 12px; font-family: monospace; border-radius: 8px; border-left: 3px solid #f57f17; }
-.msg.context { align-self: flex-start; background: #eef7f4; color: #24564a; font-size: 12px; font-family: 'SF Mono', Menlo, monospace; border-radius: 8px; border-left: 3px solid #2a7c68; max-width: 90%; }
-.typing { display: inline-block; }
-.typing::after { content: '▊'; animation: blink 0.7s infinite; }
+/* ===== 设置摘要：只列出和默认值不同、或者真正生效的东西 ===== */
+.summary {
+  flex: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 20px; background: var(--panel); border-bottom: 1px solid var(--line);
+  font-size: 12px; color: var(--muted);
+}
+.summary .label { color: var(--faint); }
+.summary sl-tag { cursor: pointer; }
+.summary sl-tag::part(base) { font-size: 12px; }
+.summary .edit { margin-left: auto; }
+
+/* ===== 主体 ===== */
+.main { flex: 1; display: flex; min-height: 0; }
+.chat-col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.chat {
+  flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
+  padding: 24px max(20px, calc((100% - 820px) / 2));
+}
+
+/* ===== 消息流 ===== */
+.msg { max-width: 82%; line-height: 1.65; white-space: pre-wrap; word-break: break-word; }
+.msg.user {
+  align-self: flex-end; background: var(--accent); color: #fff;
+  padding: 10px 14px; border-radius: 16px 16px 4px 16px;
+}
+.msg.assistant {
+  align-self: flex-start; background: var(--panel); border: 1px solid var(--line);
+  padding: 12px 16px; border-radius: 16px 16px 16px 4px; box-shadow: 0 1px 2px rgba(16,24,40,.04);
+}
+/* 过程类消息：工具、计划、步骤 —— 一律做成安静的细线条，不和回答抢视线 */
+.msg.tool, .msg.step, .msg.plan {
+  align-self: flex-start; max-width: 90%; font-family: var(--mono); font-size: 12px;
+  color: var(--muted); padding: 4px 10px; border-left: 2px solid var(--line);
+}
+.msg.tool { border-left-color: var(--sl-color-success-400); }
+.msg.step { border-left-color: var(--sl-color-warning-400); }
+.msg.plan { border-left-color: var(--sl-color-primary-400); color: var(--text); font-family: inherit; font-size: 13px; }
+.msg.phase {
+  align-self: center; font-size: 12px; color: var(--muted); background: var(--line-soft);
+  padding: 3px 12px; border-radius: 999px; max-width: 90%; text-align: center;
+}
+.msg.error {
+  align-self: center; font-size: 13px; color: var(--sl-color-danger-700);
+  background: var(--sl-color-danger-50); border: 1px solid var(--sl-color-danger-200);
+  padding: 8px 14px; border-radius: 10px;
+}
+.msg.context { align-self: flex-start; max-width: 90%; font-size: 12px; color: var(--muted); }
+.msg.context summary { cursor: pointer; user-select: none; padding: 2px 0; list-style: none; }
+.msg.context summary::-webkit-details-marker { display: none; }
+.msg.context summary::before { content: '▸ '; color: var(--faint); }
+.msg.context[open] summary::before { content: '▾ '; }
+.msg.context pre {
+  margin-top: 6px; padding: 10px 12px; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 8px; font-family: var(--mono); font-size: 11.5px; white-space: pre-wrap;
+}
+.msg img.inline-image { max-width: 240px; max-height: 180px; display: block; margin-top: 8px; border-radius: 8px; border: 1px solid var(--line); }
+.typing::after { content: '▍'; animation: blink .8s infinite; color: var(--accent); }
 @keyframes blink { 50% { opacity: 0; } }
 
-.input-area { background: #fff; border-top: 1px solid #e0e0e0; padding: 16px 24px; display: flex; gap: 12px; }
-.input-area input { flex: 1; padding: 10px 16px; border: 1px solid #ddd; border-radius: 8px; font-size: 14px; outline: none; }
-.input-area input:focus { border-color: #1a1a2e; }
-.input-area button { padding: 10px 24px; background: #1a1a2e; color: #fff; border: none; border-radius: 8px; cursor: pointer; font-size: 14px; }
-.input-area button:hover { background: #16213e; }
-.input-area button:disabled { background: #999; cursor: not-allowed; }
-.attach-bar { display: flex; gap: 10px; padding: 8px 24px 0; flex-wrap: wrap; background: #fff; }
+/* ===== 空状态 ===== */
+.welcome { margin: auto 0; padding: 32px 0; text-align: center; }
+.welcome h2 { font-size: 22px; font-weight: 600; letter-spacing: -.02em; }
+.welcome p { color: var(--muted); margin-top: 8px; }
+.welcome .suggest { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 22px; }
+.welcome .suggest button {
+  border: 1px solid var(--line); background: var(--panel); color: var(--text);
+  padding: 8px 14px; border-radius: 999px; font: inherit; font-size: 13px; cursor: pointer;
+  transition: border-color .15s, background .15s;
+}
+.welcome .suggest button:hover { border-color: var(--sl-color-primary-300); background: var(--accent-soft); }
+
+/* ===== 提问横幅（必须先处理，所以紧贴输入框上方） ===== */
+.ask-banner { padding: 0 max(20px, calc((100% - 820px) / 2)) 10px; }
+.ask-banner sl-alert::part(message) { display: flex; flex-direction: column; gap: 10px; }
+.ask-banner .ask-form { display: flex; gap: 8px; }
+.ask-banner .ask-form sl-input { flex: 1; }
+
+/* ===== 输入区 ===== */
+.composer { flex: none; padding: 0 max(20px, calc((100% - 820px) / 2)) 18px; }
+.composer-box {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
+  box-shadow: 0 4px 16px rgba(16,24,40,.06); padding: 10px 10px 8px 14px;
+  transition: border-color .15s, box-shadow .15s;
+}
+.composer-box:focus-within { border-color: var(--sl-color-primary-300); box-shadow: 0 0 0 3px var(--sl-color-primary-100); }
+.composer textarea {
+  width: 100%; border: none; outline: none; resize: none; font: inherit; font-size: 14px;
+  line-height: 1.6; max-height: 180px; background: transparent; color: var(--text); padding: 2px 0;
+}
+.composer textarea:disabled { cursor: not-allowed; }
+.composer .row { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
+.composer .row .hint { color: var(--faint); font-size: 12px; margin-right: auto; }
+.composer sl-icon-button { font-size: 18px; color: var(--muted); }
+.attach-bar { display: flex; gap: 10px; flex-wrap: wrap; padding: 2px 0 8px; }
 .attach-bar:empty { display: none; }
-.attach-thumb { position: relative; text-align: center; font-size: 11px; color: #666; }
-.attach-thumb img { height: 56px; border-radius: 6px; border: 1px solid #ddd; display: block; }
-.attach-thumb button { position: absolute; top: -6px; right: -6px; width: 18px; height: 18px; padding: 0; border-radius: 50%; border: none; background: #333; color: #fff; font-size: 12px; line-height: 18px; cursor: pointer; }
-.msg img.inline-image { max-width: 240px; max-height: 180px; display: block; margin-top: 6px; border-radius: 6px; border: 1px solid #ddd; }
-.actions { display: flex; gap: 8px; }
-.actions button.secondary { background: transparent; color: #666; border: 1px solid #ddd; }
-.actions button.secondary:hover { background: #f5f5f5; }
+.attach-thumb { position: relative; text-align: center; font-size: 11px; color: var(--muted); }
+.attach-thumb img { height: 52px; border-radius: 8px; border: 1px solid var(--line); display: block; }
+.attach-thumb button {
+  position: absolute; top: -6px; right: -6px; width: 18px; height: 18px; padding: 0; border-radius: 50%;
+  border: none; background: var(--text); color: #fff; font-size: 12px; line-height: 18px; cursor: pointer;
+}
 
 /* ===== 遥测面板 ===== */
 .telemetry {
-  width: 380px;
-  border-left: 1px solid #e0e0e0;
-  background: #fafbfc;
-  display: flex;
-  flex-direction: column;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  font-size: 12px;
+  width: 372px; flex: none; border-left: 1px solid var(--line); background: var(--panel);
+  display: flex; flex-direction: column; font-size: 12px; min-height: 0;
 }
 .telemetry.collapsed { display: none; }
-.telemetry .panel-title {
-  padding: 12px 16px;
-  background: #1a1a2e;
-  color: #fff;
-  font-size: 13px;
-  font-weight: 600;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  border-bottom: 1px solid #16213e;
+.telemetry .panel-head {
+  display: flex; align-items: center; gap: 8px; padding: 14px 16px 10px; font-weight: 600; font-size: 13px;
 }
-.telemetry .panel-title .badge {
-  background: #16213e;
-  padding: 2px 8px;
-  border-radius: 10px;
-  font-size: 10px;
-  color: #a0a0c0;
-  font-weight: normal;
-}
-.telemetry .metrics {
-  padding: 12px 16px;
-  border-bottom: 1px solid #e0e0e0;
-  background: #fff;
-}
-.telemetry .metrics-section { margin-bottom: 10px; }
-.telemetry .metrics-section:last-child { margin-bottom: 0; }
-.telemetry .metrics-section .head {
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: .05em;
-  color: #666;
-  font-weight: 600;
-  margin-bottom: 6px;
-}
-.telemetry .metrics-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px 12px;
-}
-.telemetry .metric { display: flex; flex-direction: column; }
-.telemetry .metric .label { color: #999; font-size: 10px; }
-.telemetry .metric .value { color: #1a1a2e; font-size: 14px; font-weight: 600; font-family: 'SF Mono', Menlo, monospace; }
-.telemetry .events {
-  flex: 1;
-  overflow-y: auto;
-  padding: 8px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-/* ==== Subagent 面板 ==== */
-.subagents {
-  border-bottom: 1px solid #e0e0e0;
-  padding: 10px 12px;
-  max-height: 34vh;
-  min-height: 90px;
-  overflow-y: auto;
-  /* flex:none —— 面板在 flex 列里会被 .events(flex:1) 挤没，窗口一矮就只剩一行标题 */
-  flex: none;
-}
-.subagents .head {
-  font-size: 10px; text-transform: uppercase; letter-spacing: .05em;
-  color: #666; font-weight: 600; margin-bottom: 6px;
-  display: flex; align-items: center; justify-content: space-between;
-}
-.subagents .sa-empty { color: #999; font-size: 11px; }
-.sa-row {
+.telemetry .panel-head .trace { margin-left: auto; font-family: var(--mono); font-size: 11px; color: var(--faint); font-weight: 400; }
+.metrics { padding: 0 16px 12px; display: grid; gap: 10px; }
+.metrics .group-title { font-size: 11px; color: var(--faint); margin-bottom: 6px; }
+.metrics-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.metric { background: var(--line-soft); border-radius: 8px; padding: 6px 8px; display: flex; flex-direction: column; gap: 1px; }
+.metric .label { color: var(--muted); font-size: 10.5px; }
+.metric .value { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--text); }
+.tabs { display: flex; gap: 4px; padding: 0 12px; border-bottom: 1px solid var(--line); }
+.tabs button {
+  border: none; background: none; font: inherit; font-size: 12.5px; color: var(--muted);
+  padding: 8px 8px; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px;
   display: flex; align-items: center; gap: 6px;
-  font-family: 'SF Mono', Menlo, monospace; font-size: 11px;
-  padding: 3px 0; border-bottom: 1px dashed #eee;
 }
-.sa-row .sa-name { font-weight: 600; color: #1a1a2e; }
-.sa-row .sa-meta { color: #888; }
-.sa-state {
-  padding: 1px 6px; border-radius: 8px; font-size: 10px; font-weight: 600;
-  background: #eee; color: #555;
-}
-.sa-state.running, .sa-state.queued { background: #fff4d6; color: #8a5a00; }
-.sa-state.succeeded { background: #e3f7e8; color: #1a7f37; }
-.sa-state.failed, .sa-state.cancelled { background: #fde8e8; color: #b42318; }
-.sa-state.waiting_input, .sa-state.awaiting_confirm { background: #e6f0ff; color: #1f4fd8; }
-.sa-state.blocked { background: #f0f0f0; color: #777; }
-.sa-graph { margin-top: 8px; }
-.sa-graph .sa-graph-head { font-size: 11px; color: #444; font-weight: 600; margin: 6px 0 2px; }
-.sa-node { padding-left: 10px; }
-.sa-head { display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; padding: 4px 0; }
-.sa-head .sa-caret { color: #999; width: 10px; display: inline-block; }
-.sa-head .sa-cost { margin-left: auto; color: #888; font-size: 10px; font-family: 'SF Mono', Menlo, monospace; }
-.sa-tools { padding: 2px 0 4px 20px; }
-.sa-tool { display: flex; gap: 6px; font-family: 'SF Mono', Menlo, monospace; font-size: 11px; color: #555; padding: 1px 0; }
-.sa-tool .sa-tool-ms { margin-left: auto; color: #aaa; }
-.sa-tool.bad { color: #b42318; }
-.sa-thinking { color: #8a5a00; font-style: italic; }
-.sa-truncated { color: #aaa; font-size: 10px; padding-left: 20px; }
-.sa-fail { color: #b42318; font-size: 10px; }
-/* 提问横幅 —— 放在输入区上方,因为它是"必须先处理"的东西 */
-.ask-banner {
-  background: #fff8e1; border-top: 1px solid #ffe082; padding: 10px 20px;
-  display: flex; flex-direction: column; gap: 8px;
-}
-.ask-banner .ask-q { font-size: 13px; color: #5d4037; }
-.ask-banner .ask-q b { color: #1a1a2e; }
-.ask-banner .ask-form { display: flex; gap: 8px; }
-.ask-banner input { flex: 1; padding: 8px 10px; border: 1px solid #ffd54f; border-radius: 6px; font-size: 13px; }
-.ask-banner button { padding: 8px 14px; border: none; border-radius: 6px; background: #f9a825; color: #fff; cursor: pointer; font-size: 13px; }
-.ask-banner button.ghost { background: transparent; color: #8d6e63; border: 1px solid #ffd54f; }
-.telemetry .events-head {
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: .05em;
-  color: #666;
-  font-weight: 600;
-  padding: 4px 4px 6px;
-  border-bottom: 1px solid #e0e0e0;
-  margin-bottom: 4px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-.telemetry .events-head button {
-  background: transparent;
-  border: 1px solid #ddd;
-  color: #666;
-  padding: 2px 8px;
-  border-radius: 4px;
-  cursor: pointer;
-  font-size: 10px;
-}
-.telemetry .event {
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: #fff;
-  border: 1px solid #e8e8e8;
-  font-family: 'SF Mono', Menlo, monospace;
-  font-size: 11px;
-  line-height: 1.4;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.telemetry .event .evt-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.telemetry .event .evt-name {
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 3px;
-  font-size: 10px;
-}
-.telemetry .event .evt-name.session-start,
-.telemetry .event .evt-name.session-end { background: #ede7f6; color: #4527a0; }
-.telemetry .event .evt-name.round-start,
-.telemetry .event .evt-name.round-end { background: #fff3e0; color: #e65100; }
-.telemetry .event .evt-name.llm-call { background: #e1f5fe; color: #0277bd; }
-.telemetry .event .evt-name.tool-call { background: #e8f5e9; color: #2e7d32; }
-.telemetry .event .evt-name.tool-call.failed { background: #ffebee; color: #c62828; }
-.telemetry .event .evt-name.llm-call.failed { background: #ffebee; color: #c62828; }
-.telemetry .event .evt-detail { color: #555; font-size: 11px; }
-.telemetry .event .evt-meta { color: #999; font-size: 10px; }
-.telemetry .event .span-id { color: #aaa; font-size: 10px; }
-.telemetry .event .arrow { color: #aaa; font-size: 10px; margin-right: 2px; }
+.tabs button.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 500; }
+.tabs button .count { font-family: var(--mono); font-size: 10.5px; color: var(--faint); }
+.tabs .tab-action { margin-left: auto; align-self: center; }
+.tab-panel { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px; display: none; }
+.tab-panel.active { display: flex; flex-direction: column; gap: 4px; }
 
-.telemetry .empty {
-  color: #bbb;
-  text-align: center;
-  padding: 24px 12px;
-  font-style: italic;
-  font-size: 11px;
+/* 事件流 */
+.event {
+  padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line-soft);
+  font-family: var(--mono); font-size: 11px; line-height: 1.45; display: flex; flex-direction: column; gap: 2px;
+}
+.event .evt-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.event .evt-name { font-weight: 600; padding: 0 6px; border-radius: 4px; font-size: 10.5px; background: var(--line-soft); color: var(--muted); }
+.event .evt-name.session-start, .event .evt-name.session-end { background: var(--sl-color-violet-50); color: var(--sl-color-violet-700); }
+.event .evt-name.round-start, .event .evt-name.round-end { background: var(--sl-color-amber-50); color: var(--sl-color-amber-700); }
+.event .evt-name.llm-call { background: var(--sl-color-sky-50); color: var(--sl-color-sky-700); }
+.event .evt-name.tool-call { background: var(--sl-color-emerald-50); color: var(--sl-color-emerald-700); }
+.event .evt-name.failed { background: var(--sl-color-danger-50); color: var(--sl-color-danger-700); }
+.event .evt-detail { color: var(--text); }
+.event .evt-meta { color: var(--faint); font-size: 10px; }
+.empty { color: var(--faint); text-align: center; padding: 28px 12px; font-size: 12px; line-height: 1.6; }
+
+/* 子 Agent */
+.sa-summary { color: var(--muted); font-size: 11px; margin-bottom: 4px; }
+.sa-empty { color: var(--faint); font-size: 12px; line-height: 1.6; padding: 20px 4px; text-align: center; }
+.sa-row { display: flex; align-items: center; gap: 6px; font-size: 11.5px; padding: 4px 0; border-bottom: 1px solid var(--line-soft); }
+.sa-name { font-weight: 600; color: var(--text); }
+.sa-meta { color: var(--muted); font-size: 11px; }
+.sa-state { padding: 0 7px; border-radius: 999px; font-size: 10.5px; font-weight: 500; background: var(--line-soft); color: var(--muted); line-height: 18px; }
+.sa-state.running, .sa-state.queued { background: var(--sl-color-amber-50); color: var(--sl-color-amber-700); }
+.sa-state.succeeded { background: var(--sl-color-emerald-50); color: var(--sl-color-emerald-700); }
+.sa-state.failed, .sa-state.cancelled { background: var(--sl-color-danger-50); color: var(--sl-color-danger-700); }
+.sa-state.waiting_input, .sa-state.awaiting_confirm { background: var(--sl-color-primary-50); color: var(--sl-color-primary-700); }
+.sa-graph { margin-top: 10px; }
+.sa-graph-head { font-size: 11.5px; color: var(--text); font-weight: 600; margin: 4px 0 2px; }
+.sa-node { padding-left: 8px; }
+.sa-head { display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; padding: 6px 4px; border-radius: 6px; font-size: 11.5px; }
+.sa-head:hover { background: var(--line-soft); }
+.sa-caret { color: var(--faint); width: 10px; font-size: 9px; }
+.sa-cost { margin-left: auto; color: var(--muted); font-size: 10.5px; font-family: var(--mono); }
+.sa-tools { padding: 0 0 6px 22px; }
+.sa-tool { display: flex; gap: 6px; font-family: var(--mono); font-size: 11px; color: var(--muted); padding: 1px 0; }
+.sa-tool .sa-tool-ms { margin-left: auto; color: var(--faint); }
+.sa-tool.bad { color: var(--sl-color-danger-600); }
+.sa-thinking { color: var(--sl-color-amber-700); font-style: italic; }
+.sa-truncated { color: var(--faint); font-size: 10px; }
+.sa-fail { color: var(--sl-color-danger-600); font-size: 10.5px; }
+
+/* ===== 设置抽屉 ===== */
+sl-drawer::part(panel) { width: min(440px, 100vw); }
+sl-drawer {
+  --sl-input-height-medium: 36px; --sl-input-font-size-medium: 14px;
+  --sl-input-label-font-size-medium: 13px; --sl-toggle-size-medium: 16px;
+}
+sl-drawer sl-switch::part(label), sl-drawer sl-radio::part(label) { font-size: 14px; }
+sl-drawer sl-input::part(form-control-label), sl-drawer sl-select::part(form-control-label) { color: var(--muted); margin-bottom: 2px; }
+sl-drawer sl-alert::part(message) { padding: 10px 12px 10px 0; font-size: 12.5px; line-height: 1.55; }
+sl-drawer sl-alert::part(icon) { font-size: 16px; padding-inline-start: 12px; }
+sl-drawer::part(body) { padding-top: 4px; }
+.section { padding: 14px 0; border-bottom: 1px solid var(--line-soft); }
+.section:last-child { border-bottom: none; }
+.section h3 { font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: .02em; margin-bottom: 12px; }
+.section .help { font-size: 12px; color: var(--faint); margin-top: 8px; line-height: 1.55; }
+.section sl-radio-group sl-radio { margin-bottom: 8px; }
+.section sl-radio .desc { display: block; font-size: 12px; color: var(--faint); }
+.kv { display: grid; grid-template-columns: 72px 1fr; gap: 8px 12px; font-size: 13px; align-items: start; }
+.kv dt { color: var(--muted); }
+.kv dd { color: var(--text); word-break: break-word; }
+.kv dd .mono { font-family: var(--mono); font-size: 12px; }
+.kv dd ul { list-style: none; margin-top: 4px; font-size: 12px; color: var(--muted); line-height: 1.6; }
+.drawer-foot { display: flex; justify-content: flex-end; gap: 8px; }
+
+@media (max-width: 900px) {
+  .telemetry { position: fixed; right: 0; top: 56px; bottom: 0; z-index: 10; box-shadow: -8px 0 24px rgba(16,24,40,.12); }
+  .nav { display: none; }
 }
 </style>
 </head>
 <body>
-<div class="header">
-  <h1>lll-web-agent</h1>
-  <span class="tag">Demo</span>
-  <span class="mcp-badge off" id="mcpBadge" title="MCP Server 状态">
-    <span class="dot"></span>
-    <span id="mcpBadgeText">MCP 未连接</span>
-  </span>
-  <span class="mcp-badge off" id="skillBadge" title="Skill 状态" style="cursor: help;">
-    <span class="dot"></span>
-    <span id="skillBadgeText">Skill 未启用</span>
-  </span>
-  <div class="strategy-switch">
-    <span class="strategy-label">执行策略:</span>
-    <select id="strategy" onchange="switchStrategy(this.value)">
-      <option value="react">ReAct（默认）</option>
-      <option value="plan_and_execute">Plan & Execute</option>
-    </select>
-    <label class="telemetry-toggle">
-      <input type="checkbox" id="showTelemetry" checked onchange="toggleTelemetry(this.checked)">
-      遥测面板
-    </label>
+
+<header class="topbar">
+  <div class="brand"><span class="mark">L</span>lll-web-agent</div>
+  <nav class="nav">
+    <a href="/" class="active">服务端 Agent</a>
+    <a href="/browser">浏览器端 Agent</a>
+  </nav>
+  <div class="spacer"></div>
+  <div class="tools">
+    <sl-tooltip content="新会话"><sl-icon-button name="plus-square" label="新会话" onclick="resetChat()"></sl-icon-button></sl-tooltip>
+    <sl-tooltip content="遥测面板"><sl-icon-button name="layout-sidebar-reverse" label="遥测面板" onclick="toggleTelemetry(telemetryPanel.classList.contains('collapsed'))"></sl-icon-button></sl-tooltip>
+    <sl-button size="small" onclick="openSettings()"><sl-icon slot="prefix" name="sliders"></sl-icon>设置</sl-button>
   </div>
+</header>
+
+<div class="summary" id="summary">
+  <span class="label">当前配置</span>
+  <span id="summaryTags"></span>
+  <sl-button class="edit" size="small" variant="text" onclick="openSettings()">修改</sl-button>
 </div>
+
 <div class="main">
-  <div class="chat" id="chat"></div>
-  <aside class="telemetry" id="telemetryPanel">
-    <div class="panel-title">
-      📡 Telemetry
-      <span class="badge" id="traceBadge">—</span>
+  <div class="chat-col">
+    <div class="chat" id="chat"></div>
+    <div class="ask-banner" id="askBanner" style="display:none">
+      <sl-alert variant="warning" open>
+        <sl-icon slot="icon" name="question-circle"></sl-icon>
+        <div id="askQuestion"></div>
+        <div class="ask-form">
+          <sl-input id="askInput" size="small" placeholder="回答这个 subagent 的提问..." autocomplete="off"></sl-input>
+          <sl-button size="small" variant="warning" onclick="submitAnswer()">回答</sl-button>
+          <sl-button size="small" variant="text" onclick="submitAnswer(true)">放弃</sl-button>
+        </div>
+      </sl-alert>
     </div>
-    <div class="metrics" id="metrics">
-      <div class="metrics-section">
-        <div class="head">当前 Run</div>
+    <div class="composer">
+      <div class="composer-box">
+        <div class="attach-bar" id="attachBar"></div>
+        <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行（可粘贴图片）" autocomplete="off"></textarea>
+        <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+        <div class="row">
+          <sl-tooltip content="附加图片"><sl-icon-button name="paperclip" label="附加图片" onclick="document.getElementById('fileInput').click()"></sl-icon-button></sl-tooltip>
+          <span class="hint" id="composerHint"></span>
+          <sl-button id="send" variant="primary" size="small" pill onclick="send()">发送<sl-icon slot="suffix" name="arrow-up"></sl-icon></sl-button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <aside class="telemetry" id="telemetryPanel">
+    <div class="panel-head">遥测<span class="trace" id="traceBadge">—</span></div>
+    <div class="metrics">
+      <div>
+        <div class="group-title">本轮</div>
         <div class="metrics-grid">
           <div class="metric"><span class="label">rounds</span><span class="value" id="mRounds">—</span></div>
-          <div class="metric"><span class="label">wall-clock</span><span class="value" id="mWall">—</span></div>
-          <div class="metric"><span class="label">llm calls</span><span class="value" id="mLlm">—</span></div>
-          <div class="metric"><span class="label">tool calls</span><span class="value" id="mTool">—</span></div>
-          <div class="metric"><span class="label">input tokens</span><span class="value" id="mIn">—</span></div>
-          <div class="metric"><span class="label">output tokens</span><span class="value" id="mOut">—</span></div>
+          <div class="metric"><span class="label">耗时</span><span class="value" id="mWall">—</span></div>
+          <div class="metric"><span class="label">llm 调用</span><span class="value" id="mLlm">—</span></div>
+          <div class="metric"><span class="label">工具调用</span><span class="value" id="mTool">—</span></div>
+          <div class="metric"><span class="label">input tok</span><span class="value" id="mIn">—</span></div>
+          <div class="metric"><span class="label">output tok</span><span class="value" id="mOut">—</span></div>
         </div>
       </div>
-      <div class="metrics-section">
-        <div class="head">Session 累计</div>
+      <div>
+        <div class="group-title">会话累计</div>
         <div class="metrics-grid">
-          <div class="metric"><span class="label">total runs</span><span class="value" id="sRuns">0</span></div>
-          <div class="metric"><span class="label">total rounds</span><span class="value" id="sRounds">0</span></div>
-          <div class="metric"><span class="label">total llm</span><span class="value" id="sLlm">0</span></div>
-          <div class="metric"><span class="label">total tools</span><span class="value" id="sTool">0</span></div>
-          <div class="metric"><span class="label">total input</span><span class="value" id="sIn">0</span></div>
-          <div class="metric"><span class="label">total output</span><span class="value" id="sOut">0</span></div>
+          <div class="metric"><span class="label">runs</span><span class="value" id="sRuns">0</span></div>
+          <div class="metric"><span class="label">rounds</span><span class="value" id="sRounds">0</span></div>
+          <div class="metric"><span class="label">llm 调用</span><span class="value" id="sLlm">0</span></div>
+          <div class="metric"><span class="label">工具调用</span><span class="value" id="sTool">0</span></div>
+          <div class="metric"><span class="label">input tok</span><span class="value" id="sIn">0</span></div>
+          <div class="metric"><span class="label">output tok</span><span class="value" id="sOut">0</span></div>
         </div>
       </div>
     </div>
-    <div class="subagents" id="subagentPanel">
-      <div class="head">
-        <span>🤖 Subagents</span>
-        <span id="saSummary">—</span>
-      </div>
-      <div id="saBody"><div class="sa-empty">未派出任何 subagent。试试「派一个子 agent 调研错误处理约定」或「并行统计模块和变更记录」。</div></div>
+    <div class="tabs">
+      <button class="active" data-tab="events" onclick="showTab('events')">事件流</button>
+      <button data-tab="subagents" onclick="showTab('subagents')">子 Agent <span class="count" id="saSummary">—</span></button>
+      <sl-button class="tab-action" size="small" variant="text" onclick="clearEvents()">清空</sl-button>
     </div>
-    <div class="events-head">
-      <span>事件流</span>
-      <button onclick="clearEvents()">清空</button>
-    </div>
-    <div class="events" id="events">
+    <div class="tab-panel active" id="events">
       <div class="empty">发送一条消息，即可看到 llm.call / tool.call / round.* / session.* 实时事件流</div>
+    </div>
+    <div class="tab-panel" id="subagentPanel">
+      <div id="saBody"><div class="sa-empty">未派出任何 subagent。</div></div>
     </div>
   </aside>
 </div>
-<div class="ask-banner" id="askBanner" style="display:none">
-  <div class="ask-q" id="askQuestion"></div>
-  <div class="ask-form">
-    <input id="askInput" placeholder="回答这个 subagent 的提问..." autocomplete="off" />
-    <button onclick="submitAnswer()">回答</button>
-    <button class="ghost" onclick="submitAnswer(true)">放弃</button>
+
+<sl-drawer label="设置" id="settings">
+  <div class="section">
+    <h3>执行策略</h3>
+    <sl-radio-group id="strategy" value="react">
+      <sl-radio value="react">ReAct<span class="desc">边思考边行动，适合简单直接的任务（默认）</span></sl-radio>
+      <sl-radio value="plan_and_execute">Plan &amp; Execute<span class="desc">先制定计划再逐步执行，适合复杂多步骤任务</span></sl-radio>
+    </sl-radio-group>
+    <div class="help">切换策略会重建服务端 Agent，当前对话会被清空。</div>
   </div>
-</div>
-<div class="attach-bar" id="attachBar"></div>
-<div class="input-area">
-  <input id="input" placeholder="输入消息...（可粘贴图片）" autocomplete="off" />
-  <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
-  <div class="actions">
-    <button class="secondary" title="附加图片" onclick="document.getElementById('fileInput').click()">📎</button>
-    <button id="send" onclick="send()">发送</button>
-    <button class="secondary" onclick="resetChat()">新会话</button>
+  <div class="section">
+    <h3>界面</h3>
+    <sl-switch id="showTelemetry" checked>显示遥测面板</sl-switch>
   </div>
-</div>
+  <div class="section">
+    <h3>服务端能力 · 只读</h3>
+    <dl class="kv">
+      <dt>模型</dt><dd id="infoModel">—</dd>
+      <dt>看图</dt><dd id="infoVision">—</dd>
+      <dt>MCP</dt><dd id="infoMcp">—</dd>
+      <dt>Skill</dt><dd id="infoSkill">—</dd>
+    </dl>
+    <div class="help">这些由启动 <code>demo/server.js</code> 时的环境变量决定（PROVIDER / MODEL / VISION / MCP_SERVER_CMD / SKILLS_DIR）。</div>
+  </div>
+  <div class="drawer-foot" slot="footer">
+    <sl-button onclick="settingsDrawer.hide()">取消</sl-button>
+    <sl-button variant="primary" onclick="applySettings()">应用</sl-button>
+  </div>
+</sl-drawer>
+
 <script>
 const chat = document.getElementById('chat')
 const input = document.getElementById('input')
 const sendBtn = document.getElementById('send')
 const eventsEl = document.getElementById('events')
 const telemetryPanel = document.getElementById('telemetryPanel')
+const settingsDrawer = document.getElementById('settings')
 let sending = false
+
+// ---- 设置：抽屉里改，摘要栏只显示真正生效的东西 ----
+// 服务端的模型/MCP/Skill 由启动参数决定，这里只读；页面自己能改的只有策略和遥测面板开关。
+const serverInfo = { strategy: 'react', provider: null, model: null, vision: false, mcp: null, skills: null }
+
+function openSettings() {
+  document.getElementById('strategy').value = serverInfo.strategy
+  document.getElementById('showTelemetry').checked = !telemetryPanel.classList.contains('collapsed')
+  settingsDrawer.show()
+}
+
+async function applySettings() {
+  const strategy = document.getElementById('strategy').value
+  toggleTelemetry(document.getElementById('showTelemetry').checked)
+  settingsDrawer.hide()
+  if (strategy !== serverInfo.strategy) await switchStrategy(strategy)
+}
+
+function renderSummary() {
+  const tags = []
+  if (serverInfo.provider) tags.push({ text: serverInfo.provider + ' · ' + serverInfo.model, variant: 'primary' })
+  if (serverInfo.strategy === 'plan_and_execute') tags.push({ text: 'Plan & Execute' })
+  if (serverInfo.vision) tags.push({ text: '看图' })
+  if (serverInfo.mcp && serverInfo.mcp.toolCount > 0) tags.push({ text: 'MCP · ' + serverInfo.mcp.toolCount + ' 个工具' })
+  if (serverInfo.skills && serverInfo.skills.count > 0) tags.push({ text: 'Skill · ' + serverInfo.skills.count + ' 个' })
+  if (telemetryPanel.classList.contains('collapsed')) tags.push({ text: '遥测面板已隐藏' })
+  renderTags(document.getElementById('summaryTags'), tags)
+}
+
+function renderTags(host, tags) {
+  host.innerHTML = ''
+  host.style.display = 'contents'
+  for (const t of tags) {
+    const el = document.createElement('sl-tag')
+    el.size = 'small'
+    el.pill = true
+    el.variant = t.variant || 'neutral'
+    el.textContent = t.text
+    el.addEventListener('click', openSettings)
+    host.appendChild(el)
+  }
+}
+
+function renderServerInfo() {
+  document.getElementById('infoModel').innerHTML = serverInfo.provider
+    ? `<span class="mono">${esc(serverInfo.provider)} / ${esc(serverInfo.model)}</span>` : '—'
+  document.getElementById('infoVision').textContent = serverInfo.vision ? '开（VISION=1）' : '关'
+  const mcp = serverInfo.mcp
+  if (mcp && mcp.connected && mcp.toolCount > 0) {
+    const label = mcp.connections && mcp.connections.length ? mcp.connections.map(c => c.name).join(', ') : (mcp.serverName || 'MCP')
+    const lines = mcp.toolSummaries && mcp.toolSummaries.length ? mcp.toolSummaries : mcp.toolNames
+    document.getElementById('infoMcp').innerHTML = `${esc(label)} · ${mcp.toolCount} 个工具<ul>${lines.map(n => `<li>${esc(n)}</li>`).join('')}</ul>`
+  } else {
+    document.getElementById('infoMcp').textContent = '未挂载'
+  }
+  const sk = serverInfo.skills
+  if (sk && sk.enabled && sk.count > 0) {
+    document.getElementById('infoSkill').innerHTML = `${sk.count} 个已加载<ul>${sk.skills.map(s => `<li><b>${esc(s.name)}</b> — ${esc(s.description)}</li>`).join('')}</ul>`
+  } else {
+    document.getElementById('infoSkill').textContent = '未启用'
+  }
+  renderSummary()
+}
 
 // ---- 图片附件（发给服务端 Agent 的 content parts）----
 const MAX_ATTACH_BYTES = 5 * 1024 * 1024
@@ -386,7 +492,14 @@ function contentPreview(content) {
   return Array.isArray(content) ? content.map(p => (p.type === 'text' ? p.text : '[图片]')).join(' ') : String(content || '')
 }
 
-input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send() } })
+input.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send() }
+})
+input.addEventListener('input', autoGrow)
+function autoGrow() {
+  input.style.height = 'auto'
+  input.style.height = Math.min(input.scrollHeight, 180) + 'px'
+}
 
 async function send(followup = false) {
   const msg = followup ? '' : input.value.trim()
@@ -394,9 +507,9 @@ async function send(followup = false) {
   const message = !followup && attachments.length > 0
     ? [{ type: 'text', text: msg || '请看图。' }, ...attachments.map(url => ({ type: 'image_url', image_url: { url } }))]
     : msg
-  if (!followup) { input.value = ''; attachments = []; renderAttachments() }
+  if (!followup) { input.value = ''; autoGrow(); attachments = []; renderAttachments() }
   sending = true
-  sendBtn.disabled = true
+  sendBtn.loading = true
   // 一轮对话里后台 agent 的进展不走 delta 通道 —— 不轮询的话面板要等整轮结束才动。
   startSubagentPolling()
 
@@ -431,12 +544,13 @@ async function send(followup = false) {
             case 'delta':
               if (!assistantEl) { assistantEl = addMsg('assistant', ''); assistantEl.classList.add('typing') }
               assistantEl.textContent += event.content
+              chat.scrollTop = chat.scrollHeight
               break
             case 'tool_start':
-              addMsg('tool', `🔧 调用工具: ${event.name}`)
+              addMsg('tool', `🔧 ${event.name}`)
               break
             case 'tool_end': {
-              const el = addMsg('tool', `✅ ${event.name} → `)
+              const el = addMsg('tool', `✓ ${event.name} → `)
               if (event.result && event.result.type === 'content_result') {
                 const body = document.createElement('div'); renderContent(body, event.result.parts); el.appendChild(body)
               } else {
@@ -445,10 +559,10 @@ async function send(followup = false) {
               break
             }
             case 'phase':
-              addMsg('phase', `📋 ${event.message}`)
+              addMsg('phase', event.message)
               break
             case 'plan_generated':
-              addMsg('plan', '📝 执行计划:\n' + event.plan.map(s => `  ${s.index + 1}. ${s.description}`).join('\n'))
+              addMsg('plan', '📝 执行计划\n' + event.plan.map(s => `  ${s.index + 1}. ${s.description}`).join('\n'))
               break
             case 'step_start':
               addMsg('step', `▶ Step ${event.index + 1}: ${event.description}`)
@@ -458,7 +572,7 @@ async function send(followup = false) {
               // legacy fields. Fall back to the plain fields when absent (e.g.
               // older server builds) so the handler remains forward-compat.
               const s = event.step
-              const icon = event.success ? '✅' : '❌'
+              const icon = event.success ? '✓' : '✗'
               const extras = []
               if (s) {
                 if (Array.isArray(s.toolCalls) && s.toolCalls.length > 0) {
@@ -473,7 +587,7 @@ async function send(followup = false) {
               break
             }
             case 'plan_revised':
-              addMsg('plan', '🔄 计划已修订:\n' + event.plan.map(s => `  ${s.index + 1}. ${s.description} [${s.status}]`).join('\n'))
+              addMsg('plan', '🔄 计划已修订\n' + event.plan.map(s => `  ${s.index + 1}. ${s.description} [${s.status}]`).join('\n'))
               break
             case 'done':
               if (event.content && !assistantEl) {
@@ -483,11 +597,11 @@ async function send(followup = false) {
               // plan_and_execute — gives the user a one-line summary of
               // how many tools were invoked across the whole plan.
               if (Array.isArray(event.toolCallHistory) && event.toolCallHistory.length > 0) {
-                addMsg('phase', `📊 跨步工具调用共 ${event.toolCallHistory.length} 次`)
+                addMsg('phase', `跨步工具调用共 ${event.toolCallHistory.length} 次`)
               }
               break
             case 'error':
-              addMsg('error', `❌ ${event.message}`)
+              addMsg('error', event.message)
               break
             case 'telemetry':
               renderTelemetry(event.name, event.payload)
@@ -512,7 +626,7 @@ async function send(followup = false) {
   if (assistantEl) assistantEl.classList.remove('typing')
   if (assistantEl && !assistantEl.textContent) assistantEl.remove()
   sending = false
-  sendBtn.disabled = false
+  sendBtn.loading = false
   stopSubagentPolling()
   input.focus()
 }
@@ -546,7 +660,7 @@ function renderSubagents(snap) {
   const body = document.getElementById('saBody')
   const summary = document.getElementById('saSummary')
   if (!snap || !snap.enabled) {
-    summary.textContent = '未启用'
+    summary.textContent = '关'
     body.innerHTML = '<div class="sa-empty">Subagent 未启用（服务端 SUBAGENTS=0）。</div>'
     renderAskBanner([])
     return
@@ -556,15 +670,15 @@ function renderSubagents(snap) {
   const graphs = snap.graphs || []
   const artifacts = snap.artifacts || []
   const running = agents.filter(a => a.state === 'running' || a.state === 'queued' || a.state === 'waiting_input').length
-  summary.textContent = `${running} 在跑 / ${agents.length} 总计`
+  summary.textContent = agents.length ? `${running}/${agents.length}` : ''
 
   if (agents.length === 0 && graphs.length === 0) {
-    body.innerHTML = '<div class="sa-empty">未派出任何 subagent。试试「派一个子 agent 调研错误处理约定」或「并行统计模块和变更记录」。</div>'
+    body.innerHTML = '<div class="sa-empty">未派出任何 subagent。<br>试试「派一个子 agent 调研错误处理约定」或「并行统计模块和变更记录」。</div>'
     renderAskBanner(snap.questions || [])
     return
   }
 
-  const parts = []
+  const parts = [`<div class="sa-summary">${running} 在跑 / ${agents.length} 总计</div>`]
   for (const a of agents) {
     const expanded = saExpanded(a)
     const meta = [a.type, a.nodeId ? 'node=' + a.nodeId : null, a.attempt > 1 ? 'attempt ' + a.attempt : null]
@@ -703,9 +817,9 @@ function renderAskBanner(questions) {
   if (currentAsk && currentAsk.askId === q.askId) return
   currentAsk = q
   document.getElementById('askQuestion').innerHTML =
-    `❓ <b>${esc(q.agentName)}</b>（${esc(q.taskDescription || '')}）问你：${esc(q.question)}`
-    + (pending.length > 1 ? `　<span style="color:#8d6e63">还有 ${pending.length - 1} 个提问排队</span>` : '')
-  banner.style.display = 'flex'
+    `<b>${esc(q.agentName)}</b>（${esc(q.taskDescription || '')}）问你：${esc(q.question)}`
+    + (pending.length > 1 ? `　<span style="color:var(--muted)">还有 ${pending.length - 1} 个提问排队</span>` : '')
+  banner.style.display = ''
   document.getElementById('askInput').focus()
 }
 
@@ -736,6 +850,8 @@ document.getElementById('askInput').addEventListener('keydown', e => {
 })
 
 function addMsg(role, text) {
+  const welcome = chat.querySelector('.welcome')
+  if (welcome) welcome.remove()
   const el = document.createElement('div')
   el.className = `msg ${role}`
   el.textContent = text
@@ -744,25 +860,68 @@ function addMsg(role, text) {
   return el
 }
 
-function renderContextSnapshot(context) {
-  if (!context || !context.counts) return
-  const counts = context.counts
-  const visible = context.tracks?.visible || []
-  const artifacts = context.tracks?.artifacts || []
-  const latestVisible = visible.slice(-2).map(m => `${m.role}: ${contentPreview(m.content).slice(0, 40)}`).join('\n')
-  addMsg(
-    'context',
-    '🧠 RuntimeHistory 轨道快照\n' +
+/** 空状态：一句介绍 + 几个可点的示例请求，替代原来那段长长的开场白。 */
+function showWelcome(note) {
+  chat.innerHTML = ''
+  const w = document.createElement('div')
+  w.className = 'welcome'
+  w.innerHTML = '<h2>有什么可以帮你？</h2>'
+    + '<p>Agent 跑在服务端，Key 不出服务器。右侧遥测面板实时展示每一次 LLM 与工具调用。</p>'
+    + (note ? `<p>${esc(note)}</p>` : '')
+    + '<div class="suggest"></div>'
+  const examples = [
+    '现在几点了？',
+    '帮我算一下 12*8 和 (5+3)^2，生成一份计算报告',
+    '写一首关于秋天的七言绝句',
+    '派一个子 agent 调研错误处理约定',
+    '并行统计模块和变更记录',
+  ]
+  const box = w.querySelector('.suggest')
+  for (const text of examples) {
+    const b = document.createElement('button')
+    b.textContent = text
+    b.onclick = () => { input.value = text; send() }
+    box.appendChild(b)
+  }
+  chat.appendChild(w)
+}
+
+/** RuntimeHistory 轨道快照折叠成一行，需要时再展开。 */
+function addContextSnapshot(counts, latestVisible, artifactKinds) {
+  const welcome = chat.querySelector('.welcome')
+  if (welcome) return   // 空会话的快照没有信息量，别把空状态挤掉
+  const el = document.createElement('details')
+  el.className = 'msg context'
+  const summary = document.createElement('summary')
+  summary.textContent = `🧠 上下文轨道 · all ${counts.all} · visible ${counts.visible} · model ${counts.model} · artifacts ${counts.artifacts}`
+  const pre = document.createElement('pre')
+  pre.textContent =
     `all: ${counts.all} events\n` +
     `visible: ${counts.visible} messages\n` +
     `model: ${counts.model} messages\n` +
     `artifacts: ${counts.artifacts} items` +
     (latestVisible ? `\n\nvisible 最近内容:\n${latestVisible}` : '') +
-    (artifacts.length ? `\n\nartifacts: ${artifacts.map(a => a.kind || a.type || 'event').join(', ')}` : '')
-  )
+    (artifactKinds ? `\n\nartifacts: ${artifactKinds}` : '')
+  el.append(summary, pre)
+  chat.appendChild(el)
+  chat.scrollTop = chat.scrollHeight
+}
+
+function renderContextSnapshot(context) {
+  if (!context || !context.counts) return
+  const visible = context.tracks?.visible || []
+  const artifacts = context.tracks?.artifacts || []
+  const latestVisible = visible.slice(-2).map(m => `${m.role}: ${contentPreview(m.content).slice(0, 40)}`).join('\n')
+  addContextSnapshot(context.counts, latestVisible, artifacts.map(a => a.kind || a.type || 'event').join(', '))
 }
 
 // ==== Telemetry rendering ====
+
+function showTab(name) {
+  document.querySelectorAll('.tabs button[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === name))
+  document.getElementById('events').classList.toggle('active', name === 'events')
+  document.getElementById('subagentPanel').classList.toggle('active', name === 'subagents')
+}
 
 function renderTelemetry(name, payload) {
   // 移除空状态提示
@@ -792,7 +951,14 @@ function renderTelemetry(name, payload) {
   // round.end 同样要挡：否则某个 subagent 的 round.end 会去改写主 agent 的那条气泡。
   if (name === 'round.end' && !payload.agentId) {
     const r = chat.querySelector(`[data-round-span="${payload.spanId}"]`)
-    if (r) r.textContent = `✓ Round ${payload.round} 完成 (${formatDuration(payload.durationMs)})`
+    if (r) r.textContent = `Round ${payload.round} · ${formatDuration(payload.durationMs)}`
+  }
+  // 上下文压缩落到主聊天区：用户能看见「早期历史被摘要了」而不是莫名其妙地"忘了"。
+  if (name === 'context.compacted' && payload.changed && !payload.agentId) {
+    addMsg('phase', `🗜 上下文压缩：压力 ${payload.pressure} ≥ 阈值 ${payload.thresholdTokens}，早期历史已摘要`)
+  }
+  if (name === 'context.compact_failed' && !payload.agentId) {
+    addMsg('phase', `✂️ 摘要失败，本轮改为裁剪：${payload.error}`)
   }
 
   // subagent 的几件大事直接落到主聊天区。放在这里而不是只进事件流面板:
@@ -804,7 +970,7 @@ function renderTelemetry(name, payload) {
     addMsg('phase', `✅ subagent ${payload.agentName} 完成（rounds=${payload.rounds ?? '—'}）`)
   }
   if (name === 'agent.failed') {
-    addMsg('error', `❌ subagent ${payload.agentName} 失败：${payload.failureKind ?? ''}`)
+    addMsg('error', `subagent ${payload.agentName} 失败：${payload.failureKind ?? ''}`)
   }
   if (name === 'graph.declared') {
     addMsg('plan', `🕸 依赖图已声明：${(payload.accepted || []).join(' → ')}（共 ${payload.total} 个节点）`)
@@ -856,11 +1022,6 @@ function renderTelemetry(name, payload) {
   eventsEl.appendChild(el)
   eventsEl.scrollTop = eventsEl.scrollHeight
 
-  // 每次 llm.call / tool.call 后立即更新当前 Run 指标（近似值，最终以 metrics 事件为准）。
-  if (name === 'llm.call' || name === 'tool.call' || name === 'round.start') {
-    // 从累计事件里推算不够准确（比如 ok:true 计数），交给服务端下发的 metrics 事件负责最终值。
-    // 这里仅在 session.end 中显式渲染。
-  }
   if (name === 'session.end') {
     updateRunMetricsFromSessionEnd(payload)
   }
@@ -943,7 +1104,7 @@ function buildMeta(name, p) {
 
 function updateRunMetricsFromSessionEnd(payload) {
   document.getElementById('mRounds').textContent = payload.totalRounds
-  document.getElementById('mWall').textContent = Math.round(payload.wallClockMs) + 'ms'
+  document.getElementById('mWall').textContent = formatDuration(payload.wallClockMs)
   document.getElementById('mLlm').textContent = payload.totalLlmCalls
   document.getElementById('mTool').textContent = payload.totalToolCalls
   const u = payload.usage || {}
@@ -968,6 +1129,16 @@ function clearEvents() {
   eventsEl.innerHTML = '<div class="empty">事件流已清空</div>'
 }
 
+function resetMetricsUI() {
+  document.getElementById('traceBadge').textContent = '—'
+  for (const id of ['mRounds','mWall','mLlm','mTool','mIn','mOut']) {
+    document.getElementById(id).textContent = '—'
+  }
+  for (const id of ['sRuns','sRounds','sLlm','sTool','sIn','sOut']) {
+    document.getElementById(id).textContent = '0'
+  }
+}
+
 /** 毫秒 → 人读字符串：<1s "523ms" · <60s "5.2s" · 否则 "2m18s" */
 function formatDuration(ms) {
   if (ms < 1000) return Math.round(ms) + 'ms'
@@ -979,22 +1150,16 @@ function formatDuration(ms) {
 
 function toggleTelemetry(on) {
   telemetryPanel.classList.toggle('collapsed', !on)
+  renderSummary()
 }
 
 async function resetChat() {
   try {
     await fetch('/reset', { method: 'POST' })
   } catch {}
-  chat.innerHTML = ''
+  showWelcome()
   eventsEl.innerHTML = '<div class="empty">session 已重置</div>'
-  document.getElementById('traceBadge').textContent = '—'
-  for (const id of ['mRounds','mWall','mLlm','mTool','mIn','mOut']) {
-    document.getElementById(id).textContent = '—'
-  }
-  for (const id of ['sRuns','sRounds','sLlm','sTool','sIn','sOut']) {
-    document.getElementById(id).textContent = '0'
-  }
-  addMsg('assistant', '会话已重置，请开始新的对话。')
+  resetMetricsUI()
   // reset() 会连带 closeSubagents() —— 面板必须跟着清,否则会留着一批已经不存在的 agent。
   // saManual 也要清:新会话的 agentId 是全新分配的,留着旧的手动展开/折叠状态没有意义,
   // 而且理论上（虽然目前不会）可能撞上新会话里复用的 agentId。
@@ -1010,27 +1175,27 @@ async function switchStrategy(strategy) {
       body: JSON.stringify({ strategy }),
     })
     if (!res.ok) throw new Error('Server returned ' + res.status)
-    chat.innerHTML = ''
+    serverInfo.strategy = strategy
+    renderSummary()
+    showWelcome(strategy === 'plan_and_execute'
+      ? '已切换到 Plan & Execute：先制定计划再逐步执行，遥测面板会出现 plan.planner / plan.step / plan.synthesizer 三类 llm.call。'
+      : '已切换到 ReAct：边思考边行动，遥测面板按轮展示 round.start → llm.call → tool.call → round.end。')
     eventsEl.innerHTML = '<div class="empty">策略已切换 — 下一次发送即会展示新的事件流</div>'
-    for (const id of ['mRounds','mWall','mLlm','mTool','mIn','mOut']) {
-      document.getElementById(id).textContent = '—'
-    }
-    for (const id of ['sRuns','sRounds','sLlm','sTool','sIn','sOut']) {
-      document.getElementById(id).textContent = '0'
-    }
-    const label = strategy === 'plan_and_execute' ? 'Plan & Execute' : 'ReAct'
-    addMsg('assistant', `已切换到 ${label} 策略。${strategy === 'plan_and_execute' ? '\n\nPlan & Execute 模式会先制定执行计划，再逐步执行。适合复杂多步骤任务。遥测面板会展示 plan.planner / plan.step / plan.synthesizer 不同 operation.name 的 llm.call 事件。' : '\n\nReAct 模式边思考边行动，适合简单直接的任务。遥测面板会展示每一轮的 round.start → llm.call → tool.call → round.end 事件。'}`)
+    resetMetricsUI()
   } catch (err) {
     addMsg('error', `切换策略失败: ${err.message}\n请确认已启动 Demo 服务器: OPENAI_API_KEY=sk-xxx node demo/server.js`)
   }
 }
 
-addMsg('assistant', '你好！我是 lll-web-agent 的 Demo。我可以查询时间和做数学计算。\n\n💡 右上角可以切换执行策略：\n  • ReAct — 边思考边行动（默认）\n  • Plan & Execute — 先规划再执行（适合复杂任务）\n\n📡 右侧遥测面板会实时展示事件流和聚合指标：\n  • llm.call — 每次 LLM 调用的 tokens / 耗时 / operation.name\n  • tool.call — 每次工具执行的结果 / 错误分类 / 字节数\n  • round.* / session.* — ReAct 轮次和会话生命周期\n\n🔌 MCP 集成：启动服务器时设置 MCP_SERVER_CMD 可挂载社区/自建 MCP Server 的工具到 agent.tools（状态见左上角徽章）')
+showWelcome()
+renderSummary()
 input.focus()
 
-// 页面加载时同步服务端当前策略与 session 指标
-fetch('/strategy').then(r => r.json()).then(({ strategy }) => {
-  document.getElementById('strategy').value = strategy
+// 页面加载时同步服务端当前策略、模型信息与 session 指标
+fetch('/strategy').then(r => r.json()).then((s) => {
+  Object.assign(serverInfo, { strategy: s.strategy, provider: s.provider ?? null, model: s.model ?? null, vision: !!s.vision })
+  document.getElementById('composerHint').textContent = s.vision ? '可粘贴或附加图片' : ''
+  renderServerInfo()
 }).catch(() => {})
 fetch('/metrics').then(r => r.json()).then(({ lastRun, session }) => {
   renderMetrics(lastRun, session)
@@ -1043,45 +1208,17 @@ fetch('/context').then(r => r.json()).then(renderContextSnapshot).catch(() => {}
 fetch('/agents').then(r => r.json()).then(renderSubagents).catch(() => {})
 setInterval(() => { if (!sending) refreshSubagents() }, 3000)
 
-// 查询当前 MCP 挂载状态，渲染左上角徽章
+// MCP 与 Skill 的挂载状态：放进设置抽屉的只读区，摘要栏里只显示一个计数。
 fetch('/mcp-status').then(r => r.json()).then((s) => {
-  const badge = document.getElementById('mcpBadge')
-  const text = document.getElementById('mcpBadgeText')
-  if (s.connected && s.toolCount > 0) {
-    badge.className = 'mcp-badge on'
-    const serverLabel = s.connections && s.connections.length
-      ? s.connections.map(c => c.name).join(', ')
-      : (s.serverName || 'MCP')
-    const summaries = s.toolSummaries && s.toolSummaries.length ? s.toolSummaries : s.toolNames
-    text.textContent = `MCP: ${s.toolCount} 工具 (${serverLabel})`
-    badge.title = `MCP Server 已挂载 (${serverLabel}):\n` + summaries.map(n => '  • ' + n).join('\n')
-    addMsg('phase', `🔌 已挂载 MCP Server "${serverLabel}"，工具数 ${s.toolCount}:\n${summaries.map(n => '  • ' + n).join('\n')}`)
-  } else {
-    badge.className = 'mcp-badge off'
-    text.textContent = 'MCP 未挂载'
-    badge.title = '服务器未配置 MCP_SERVER_CMD 环境变量，未挂载任何 MCP Server。\n\n示例:\n  MCP_SERVER_CMD=node \\\n  MCP_SERVER_ARGS="src/mcp/__fixtures__/mock-mcp-server.js" \\\n  OPENAI_API_KEY=sk-xxx node demo/server.js'
-  }
+  serverInfo.mcp = s
+  renderServerInfo()
 }).catch(() => {})
 
-// 查询技能加载状态，渲染技能徽章。服务端 Agent 已按 local provider 加载了
-// demo/skills/，技能清单会自动注入系统提示，LLM 用 skill 元工具按需调用。
+// 服务端 Agent 已按 local provider 加载了 demo/skills/，技能清单会自动注入系统提示，
+// LLM 用 skill 元工具按需调用。
 fetch('/skills-status').then(r => r.json()).then((s) => {
-  const badge = document.getElementById('skillBadge')
-  const text = document.getElementById('skillBadgeText')
-  if (s.enabled && s.count > 0) {
-    badge.className = 'mcp-badge on'
-    text.textContent = `Skill: ${s.count} 个已加载`
-    const lines = s.skills.map(sk => {
-      const files = sk.files.length ? ` (+${sk.files.length} 文件)` : ''
-      return `  • ${sk.name}${files}: ${sk.description}`
-    })
-    badge.title = `已加载技能 (目录 ${s.dir}):\n` + lines.join('\n')
-    addMsg('phase', `🧩 已加载 ${s.count} 个技能，对话中说出匹配的请求即可触发:\n${lines.join('\n')}\n\n试试:\n  • "帮我算一下 12*8 和 (5+3)^2，生成一份计算报告" — math-report 技能\n  • "写一首关于秋天的七言绝句" — ancient-poet 技能(会读 references 里的格律)`)
-  } else {
-    badge.className = 'mcp-badge off'
-    text.textContent = 'Skill 未启用'
-    badge.title = '未找到 demo/skills 目录，技能系统未启用。\n\n换目录: SKILLS_DIR=/path/to/skills node demo/server.js'
-  }
+  serverInfo.skills = s
+  renderServerInfo()
 }).catch(() => {})
 </script>
 </body>

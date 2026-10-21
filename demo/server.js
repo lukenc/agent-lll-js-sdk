@@ -69,7 +69,6 @@ import {
   createSkillRegistry,
   listAgentTypes,
   SUBAGENT_TOOL_NAMES,
-  defaultTokenBudget,
   contentResult, imagePart,
 } from '../src/index.js'
 import { createActivityLedger } from './lib/activity.js'
@@ -108,6 +107,33 @@ const LLM_URL = process.env.LLM_URL || undefined
 // 多模态：模型能看图时设 VISION=1。关闭时带图的用户消息会被 SDK 在入口拒绝，
 // 工具返回的图以 unsupported_content 工具级失败 —— 这是 SDK 对非视觉模型的约定。
 const VISION = process.env.VISION === '1' || process.env.VISION === 'true'
+
+// 上下文控制（docs/design/context-control.md）。不设 CONTEXT_WINDOW 时窗口查 SDK 的模型注册表，
+// 查不到回退 128000。演示压缩时用小窗口：CONTEXT_WINDOW=24000 CONTEXT_THRESHOLD=9000 CONTEXT_RETAIN=1500
+// （阈值要明显高于「系统提示 + 工具」的固定开销，本 demo 约 6000 token）。
+// CONTEXT_THRESHOLD 含小数点按比例（0.8），否则按绝对 token 数；CONTEXT_COMPACTION=0 关闭摘要（只裁剪）。
+// CONTEXT_MAX_OUTPUT 设了才会作为 max_tokens 发给供应商。
+const CONTEXT_WINDOW = process.env.CONTEXT_WINDOW ? Number(process.env.CONTEXT_WINDOW) : undefined
+const CONTEXT_MAX_OUTPUT = process.env.CONTEXT_MAX_OUTPUT ? Number(process.env.CONTEXT_MAX_OUTPUT) : undefined
+const CONTEXT_THRESHOLD = process.env.CONTEXT_THRESHOLD || ''
+const CONTEXT_COMPACTION = process.env.CONTEXT_COMPACTION !== '0' && process.env.CONTEXT_COMPACTION !== 'false'
+// 摘要后原样保留的最近尾巴（token）。默认是 messageBudget 的 16%；小窗口演示里系统提示 + 工具
+// 已占去大半阈值，默认尾巴会把整段历史都「保留」下来，压缩无物可压，所以演示时要调小。
+const CONTEXT_RETAIN = process.env.CONTEXT_RETAIN ? Number(process.env.CONTEXT_RETAIN) : undefined
+const CONTEXT_OPTS = {
+  ...(CONTEXT_WINDOW ? { contextWindow: CONTEXT_WINDOW } : {}),
+  ...(CONTEXT_MAX_OUTPUT ? { maxOutputTokens: CONTEXT_MAX_OUTPUT } : {}),
+  compaction: !CONTEXT_COMPACTION
+    ? false
+    : {
+      ...(CONTEXT_THRESHOLD.includes('.')
+        ? { thresholdRatio: Number(CONTEXT_THRESHOLD) }
+        : CONTEXT_THRESHOLD
+          ? { thresholdTokens: Number(CONTEXT_THRESHOLD) }
+          : {}),
+      ...(CONTEXT_RETAIN !== undefined ? { retainTokens: CONTEXT_RETAIN } : {}),
+    },
+}
 
 // MCP 集成 —— 可选。未设置 MCP_SERVER_CMD 时完全跳过,向后兼容。
 const MCP_SERVER_CMD = process.env.MCP_SERVER_CMD
@@ -600,10 +626,10 @@ function createAgent(strategy) {
         },
       }
       : {}),
-    // Token 计量：配了 tokenBudget 才会走 ContextManager，也才有 usage 锚定。
-    // 不配的话 _runPipeline 走「简单模式」，直接把 memory 里的消息发出去，
-    // 既不裁剪也不计量。demo 里开着，好让遥测面板能看到置信度变化。
-    tokenBudget: defaultTokenBudget(),
+    // 上下文控制：窗口 / 压缩阈值 / 输出预留。SDK 默认开启，裁剪目标是
+    // messageBudget（窗口 − 输出预留），首轮总是走 ContextManager，usage 锚定照常可见。
+    // 不再显式传 tokenBudget —— 那会把裁剪目标钉死在 120000，盖过小窗口演示。
+    context: CONTEXT_OPTS,
     // Spill：单条工具结果超过上限时转存，模型侧只留头尾摘要 + 取回地址。
     // 未配置（SPILL=0）时 agent._spill 恒为 null，工具结果逐字节与从前一致。
     // Node 侧默认落临时文件目录；spill_read 工具自动注入并注册为基础工具。
@@ -673,6 +699,8 @@ function pipeTelemetry(agent, res) {
     // 上下文组装：带 tokenConfidence（usage / estimated）与各区段计价。
     // 面板上能直接看到「这一轮的 token 数是实测锚定的还是纯估的」。
     'context.assembled',
+    // 上下文压缩：token 阈值触发的摘要（changed=true 表示真的写入了摘要）与失败退化。
+    'context.compacted', 'context.compact_failed',
     // subagent 系统的事件。列在这里而不是订阅 '*' —— 事件流面板是给人看的,
     // 图的每一次 tick 都推过去会把真正重要的几条淹掉。
     'agent.spawn', 'agent.state', 'agent.succeeded', 'agent.failed', 'agent.cancelled',
@@ -898,7 +926,8 @@ const server = createServer(async (req, res) => {
   // 获取当前策略
   if (req.method === 'GET' && req.url === '/strategy') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
-    res.end(JSON.stringify({ strategy: currentStrategy }))
+    // 模型信息只读展示在页面的设置摘要里；不含 Key。
+    res.end(JSON.stringify({ strategy: currentStrategy, provider: PROVIDER, model: MODEL, vision: VISION, context: agent?.context ?? null }))
     return
   }
 

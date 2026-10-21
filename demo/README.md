@@ -2,7 +2,7 @@
 
 这个目录是一个**可交互的完整应用**，用来演示 `lll-web-agent` SDK 跑起来是什么效果。
 它和 `examples/`（纯命令行的 API 教程脚本）不同：demo 是一个带网页 UI、遥测面板、
-MCP 配置面板的小产品。
+设置抽屉的小产品。
 
 > 想看「怎么调 API」？去 `examples/`。
 > 想看「跑起来什么样」？就在这里。
@@ -28,6 +28,8 @@ MCP 配置面板的小产品。
 - Node.js >= 18（用到内置 `fetch`）
 - 一个 LLM 的 API Key（OpenAI / DeepSeek / 通义千问等任选其一）
 - 浏览器端 demo（`/browser`）需要先构建一次 bundle：在仓库根目录运行 `npm run build`
+- 页面的 UI 组件（抽屉、开关、按钮等）来自 [Shoelace](https://shoelace.style) 2.20.1，经 jsDelivr CDN 加载，
+  打开页面需要能访问 `cdn.jsdelivr.net`。它只是 demo 页面的依赖，SDK 本身仍然零运行时依赖。
 
 ---
 
@@ -52,7 +54,7 @@ DYNAMIC_MCP=1 OPENAI_API_KEY=sk-xxx node demo/server.js
 启动后访问：
 
 - **http://localhost:3000** — 服务端 Agent（流式对话 + 遥测面板 + 策略切换）
-- **http://localhost:3000/browser** — 浏览器端 Agent（10 个本地工具 + MCP 面板）
+- **http://localhost:3000/browser** — 浏览器端 Agent（10 个本地工具 + 设置抽屉里一键挂载 MCP）
 
 这一条命令打开的能力：
 
@@ -60,7 +62,7 @@ DYNAMIC_MCP=1 OPENAI_API_KEY=sk-xxx node demo/server.js
 - ✅ 浏览器端 Agent（前提：第 1 步已 `npm run build`）
 - ✅ 遥测面板：实时事件流 + Run/Session 聚合指标
 - ✅ RuntimeHistory 上下文轨道快照：`all` / `visible` / `model` / `artifacts`
-- ✅ MCP 面板一键挂载（内置搜索、SearXNG、mock 等预设），并保留 `title` / `icons` / `outputSchema` / `execution.taskSupport` / `annotations`
+- ✅ 设置抽屉里一键挂载 MCP（内置搜索、SearXNG、mock 等预设），并保留 `title` / `icons` / `outputSchema` / `execution.taskSupport` / `annotations`
 - ✅ `DYNAMIC_MCP=1` 动态 MCP：LLM 可在对话中自主调用 `load_mcp_server` 加载工具
 
 > 用 DeepSeek：把第 3 步换成 `DYNAMIC_MCP=1 DEEPSEEK_API_KEY=sk-xxx node demo/server.js`。
@@ -85,7 +87,8 @@ OPENAI_API_KEY=sk-xxx node demo/server.js
 
 - 流式对话（边生成边显示）
 - 内置两个工具：`get_current_time`（查时间）、`calculate`（算数学）
-- 右上角切换执行策略：**ReAct**（边想边做，默认）/ **Plan & Execute**（先规划再执行）
+- 右上角「设置」抽屉里切换执行策略：**ReAct**（边想边做，默认）/ **Plan & Execute**（先规划再执行）；
+  顶栏下方的摘要只列出和默认值不同的配置，以及服务端已挂载的 MCP / Skill
 - 右侧**遥测面板**实时展示 `llm.call` / `tool.call` / `round.*` / `session.*` 事件，
   以及当前 Run 和 Session 的聚合指标（tokens / 耗时 / 调用次数）
 
@@ -142,19 +145,23 @@ node demo/server.js
 
 ### 在页面里完整配置 Agent
 
-点开页面顶部配置栏，逐项填好后点「连接」：
+首次打开会自动弹出右侧的「设置」抽屉，填好后点「连接并应用」：
 
-1. **主任务模型（思考模型）**：供应商（默认通义千问）、模型名、**API Key**、执行策略（ReAct / Plan & Execute）
-2. **简单任务模型（可选，sidecar）**：单独给意图识别 / 工具筛选 / 记忆摘要用的小模型；留空则复用主模型
-3. **启用意图识别**：开启后每轮对话前先用简单模型判断复杂度/清晰度并筛工具，遥测面板会出 `agent.intent` 事件
-4. **注入 ask_user 工具**：开启后 LLM 信息不足时会弹真人对话框向你追问（如「查天气」不说城市）
-5. **启用技能系统**：开启后从 server 的 `/skill-source` 经 HTTP provider 加载 `demo/skills`（默认勾选）
-6. 点「连接」生成 Agent 并订阅遥测
+1. **模型**：供应商（默认通义千问）、模型名、**API Key**；自定义 API URL 收在「高级」里
+2. **执行策略**：ReAct / Plan & Execute
+3. **能力开关**：意图识别、ask_user 弹窗、宿主自带 ask_user、技能系统、子 Agent、看图
+4. **简单任务模型（可选，折叠）**：单独给意图识别 / 工具筛选 / 记忆摘要用的小模型；留空则复用主模型
+5. **MCP Server**：选预设点「挂载」，即时生效，不用重新连接
+6. 点「连接并应用」生成 Agent 并订阅遥测
+
+连接后抽屉收起，顶栏下方只留一行摘要：当前模型，加上**和默认值不同**的那几项
+（例如「意图识别 关」「看图」「Plan & Execute」）。点摘要里任一项可重新打开抽屉。
+非敏感配置存在 localStorage；API Key 只存 sessionStorage，同一标签页刷新会自动重连，关掉标签页即清。
 
 ### 浏览器端完整能力清单
 
 - 10 个本地工具：时间、计算、天气、单位换算、随机生成、文本处理、改页面外观、记事本（localStorage）、弹窗、倒计时
-- MCP 工具：通过「🔌 MCP Server」面板挂载（走服务端代理，见用法三方式 A），挂完热更新到 Agent，不丢对话
+- MCP 工具：通过「设置」抽屉的「MCP Server」一节挂载（走服务端代理，见用法三方式 A），挂完热更新到 Agent，不丢对话
 - 意图识别 + 工具筛选（sidecar 小模型）
 - `ask_user` 交互式追问（真人弹框回答）
 - 技能系统（HTTP provider ← `/skill-source`）：Level 1 清单自动注入、`skill` 加载正文、`skill_resource` 读附属文件
@@ -179,9 +186,9 @@ node demo/server.js
 
 demo 支持把外部 MCP server 的工具挂到 Agent 上。有三种挂法。
 
-### 方式 A：浏览器面板一键挂载（最简单）
+### 方式 A：浏览器端设置抽屉一键挂载（最简单）
 
-启动 server 后，在网页的「🔌 MCP Server」面板选一个预设点「挂载」。
+启动 server 后，打开 `/browser` 的「设置」抽屉，在「MCP Server」一节选一个预设点「挂载」。
 内置预设：
 
 | 预设 | 说明 | 依赖 |
@@ -266,8 +273,8 @@ SKILLS_DIR=/path/to/your/skills OPENAI_API_KEY=sk-xxx node demo/server.js
 ### 服务端 Agent（`/`）
 
 技能在 server 端用 local provider（`{ type: 'local', dir: SKILLS_DIR }`）加载，
-Level 3 走 server 注入的、限定在 `SKILLS_DIR` 内的 `read_file` 工具。页面左上角有
-**Skill 徽章**显示已加载技能数与清单，连接后会推一条提示消息带触发示例。
+Level 3 走 server 注入的、限定在 `SKILLS_DIR` 内的 `read_file` 工具。顶栏下方的
+摘要会显示「Skill · N 个」，「设置」抽屉的只读区列出技能清单。
 
 ### 浏览器端 Agent（`/browser`）
 
@@ -276,8 +283,8 @@ Level 3 走 server 注入的、限定在 `SKILLS_DIR` 内的 `read_file` 工具�
 按技能 provider 的 wire 协议提供技能清单与文件；Level 3 由 SDK 自动注入的
 `skill_resource` 工具再发一次 `GET /skill-source/skills/<name>/<path>` 读取。
 
-页面配置栏有「**启用技能系统**」勾选框（默认勾选），顶部有 **Skill 徽章**。
-勾选并「连接」后，说出匹配请求即可触发。注意 `file://` 直接打开时技能系统不可用
+「设置」抽屉里有「**技能系统**」开关（默认开启，开关下方列出可用技能）。
+开启并「连接并应用」后，说出匹配请求即可触发。注意 `file://` 直接打开时技能系统不可用
 （依赖 server 的 `/skill-source`），必须经 `http://localhost:3000/browser` 访问。
 
 > `disable-model-invocation: true` 的技能不会出现在 Level 1 清单里，也不能被 `skill`
@@ -387,6 +394,31 @@ const owner = payload.agentId ?? 'main'
 
 两处都有上限（每个 agent 最多 20 条工具流水、最多 50 个 agent），因为一个跑飞的
 agent 可能调几百次工具，无界数组会把内存和响应体一起撑爆。
+
+---
+
+## 上下文控制（窗口 / 压缩 / 输出预留）
+
+SDK 默认开启。设计说明见 [`docs/design/context-control.md`](../docs/design/context-control.md)。
+
+| 环境变量 | 作用 |
+|---|---|
+| `CONTEXT_WINDOW` | 窗口大小（token）；不设则查 SDK 模型注册表，查不到回退 128000 |
+| `CONTEXT_THRESHOLD` | 压缩触发点：带小数点按比例（`0.8`），否则按绝对 token 数（`2500`）；不设默认 0.8 |
+| `CONTEXT_COMPACTION=0` | 关闭摘要；超窗时只裁剪，请求照常发出 |
+| `CONTEXT_MAX_OUTPUT` | 输出预留；**设了才会**作为 `max_tokens` 发给供应商 |
+| `CONTEXT_RETAIN` | 摘要后原样保留的最近尾巴（token）；默认 messageBudget 的 16% |
+
+小窗口演示压缩（发几段长材料后聊天区会出现「🗜 上下文压缩」）：
+
+```bash
+CONTEXT_WINDOW=24000 CONTEXT_THRESHOLD=9000 CONTEXT_RETAIN=1500 node demo/server.js
+```
+
+阈值要明显高于「系统提示 + 工具」的固定开销（本 demo 开着子 Agent 时约 6000 token）。
+阈值比固定开销还低时每轮都会尝试压缩、却没有可压的历史 —— SDK 会在每次 run 内退避，但演示看不到效果。
+
+浏览器端 `/browser` 在设置抽屉里有「上下文压缩」开关与「上下文窗口」输入框，效果相同。
 
 ---
 
