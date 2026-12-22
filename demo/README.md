@@ -111,7 +111,24 @@ PROVIDER=openai MODEL=gpt-4o-mini OPENAI_API_KEY=sk-xxx node demo/server.js
 
 # 换端口（默认 3000，被占用时会自动 +1 重试）
 PORT=8080 OPENAI_API_KEY=sk-xxx node demo/server.js
+
+# OpenAI Responses 协议（原生 /v1/responses 或兼容网关）
+PROVIDER=openai-responses PROTOCOL=openai-responses \
+OPENAI_RESPONSES_API_KEY=sk-xxx OPENAI_RESPONSES_MODEL=gpt-4o-mini \
+node demo/server.js
+
+# OpenAI Responses 走自定义网关（URL 指向 <gateway>/v1/responses）
+PROVIDER=openai-responses PROTOCOL=openai-responses \
+OPENAI_RESPONSES_API_KEY=sk-xxx OPENAI_RESPONSES_MODEL=your-model \
+LLM_URL=https://your-gateway/v1/responses node demo/server.js
 ```
+
+Responses 可选环境变量：`OPENAI_RESPONSES_STORE`（`true` / `false`）、
+`OPENAI_RESPONSES_INCLUDE`（逗号分隔，如 `reasoning.encrypted_content`）、
+`OPENAI_RESPONSES_REASONING_SUMMARY`（`auto` / `concise` / `detailed`）、
+`OPENAI_RESPONSES_MAX_TOKENS`、`OPENAI_RESPONSES_VISION`、`OPENAI_RESPONSES_EFFORT`。
+服务端设置抽屉与 `/model-config` 也可切换协议并修改这三项 Responses 选项；
+浏览器端设置抽屉在协议选 `openai-responses` 时显示同一组 Responses 选项。
 
 ---
 
@@ -147,7 +164,7 @@ node demo/server.js
 
 首次打开会自动弹出右侧的「设置」抽屉，填好后点「连接并应用」：
 
-1. **模型**：供应商（默认通义千问）、模型名、**API Key**；自定义 API URL 收在「高级」里
+1. **模型**：供应商（默认通义千问；可选 `openai-responses`）、模型名、**API Key**、线协议（OpenAI Chat / Anthropic Messages / OpenAI Responses）；选 OpenAI Responses 时可展开设置 `store`、`include`、`reasoningSummary`；自定义 API URL 收在「高级」里
 2. **执行策略**：ReAct / Plan & Execute
 3. **能力开关**：意图识别、ask_user 弹窗、宿主自带 ask_user、技能系统、子 Agent、看图
 4. **简单任务模型（可选，折叠）**：单独给意图识别 / 工具筛选 / 记忆摘要用的小模型；留空则复用主模型
@@ -184,13 +201,22 @@ node demo/server.js
 
 ## 用法三：挂载 MCP Server（给 Agent 加真实工具）
 
-demo 支持把外部 MCP server 的工具挂到 Agent 上。有三种挂法。
+demo 支持把外部 MCP server 的工具挂到 Agent 上。有四种挂法。
 
-### 方式 A：浏览器端设置抽屉一键挂载（最简单）
+### 方式 A：浏览器端设置抽屉挂载 / 贴配置（最简单）
+
+两种入口都在同一个「MCP Server」小节：
+
+- **一键挂载**：选预设点「挂载」；
+- **贴配置**：把 MCP Server README 里的 `mcpServers` 片段（含 `headers` 鉴权，如
+  `Authorization: Bearer <token>`）粘进输入框点「接入配置」。远程服务端要 OAuth 时，
+  状态条会给出「打开授权页」。
+- **让 Agent 自己接**：页面的浏览器端 Agent 带一个 `mcp_connect` 工具——用户贴来一段
+  「请配置这个 MCP 服务」的说明时，模型可以按其中的 URL 与请求头直接调用它完成接入，
+  无需人工点按钮。
 
 启动 server 后，打开 `/browser` 的「设置」抽屉，在「MCP Server」一节选一个预设点「挂载」。
 内置预设：
-
 | 预设 | 说明 | 依赖 |
 |---|---|---|
 | ⭐ 内置搜索 | 搜狗搜索 + 网页抓取，零依赖、秒启、国内直连 | 无 |
@@ -201,9 +227,20 @@ demo 支持把外部 MCP server 的工具挂到 Agent 上。有三种挂法。
 | 🧪 mock | 仓库自带的 echo / add 测试 server | 无 |
 
 挂载后工具名会自动加命名空间前缀 `mcp__<name>__<tool>`，Agent 立即可用，不丢对话。
+注意：浏览器端调用走 `/mcp-call` 代理，**不经过服务端那套审批 / 追加授权**（那套是给服务端
+Agent 的对话用的，交互面板在服务端页面）。浏览器端 Agent 自己不想要某个 MCP 工具，用
+`hooks.beforeToolCall` 把关，或别把它放进 `tools`。
 demo 会把 MCP 官方工具 metadata 一并透传到服务端 Agent 和浏览器端 Agent：UI 可读到
 `title` / `icons`，大模型可在工具 description 与系统提示里看到 `outputSchema` 和
 `execution.taskSupport` 摘要。
+
+**持久化**：贴进来的服务端配置与 OAuth 凭据会落盘，重启 demo 后自动恢复，不需要重新贴
+配置或重新授权。默认位置 `~/.lll-web-agent/demo/mcp-servers.json`（配置，`exportServers`
+的输出）与 `~/.lll-web-agent/demo/mcp-auth.json`（token / 动态注册结果，0600），用
+`MCP_CONFIG_FILE` / `MCP_AUTH_FILE` 改位置。配置**不放进仓库目录**，因为贴进来的配置经常
+直接带 bearer token。`GET /mcp-servers` 返回当前配置（宿主自己存设置时读它）；浏览器页
+MCP 小节的「存储自检」按钮会在真实浏览器里跑一遍 localStorage / IndexedDB 的凭据存储
+契约测试。
 
 ### 方式 B：启动时用环境变量挂载
 
@@ -231,6 +268,47 @@ DYNAMIC_MCP=1 OPENAI_API_KEY=sk-xxx node demo/server.js
 
 然后在对话里说「联网搜一下 MCP 是什么」——LLM 会自己调用 `load_mcp_server`
 加载内置搜索 server，再用搜索结果回答。
+
+### 方式 D：贴一段配置（`mcpServers`，推荐）
+
+**把 MCP Server README 里那段配置原样贴进来就行** —— 不用管各家字段写法的差异。
+打开任意一个页面的右侧「遥测 → MCP」标签，点「填入示例」或直接粘贴 README，再点「接入」：
+
+- 接受 `{"mcpServers": {...}}`（Claude Desktop / Claude Code / Cursor / Windsurf / Cline）、
+  VS Code 的 `{"servers": {...}, "inputs": [...]}`、opencode 的数组式 `command` / `environment`、
+  Gemini CLI 的 `httpUrl` / `includeTools`，以及整段 Markdown（从代码块里找配置）；
+- `${VAR}` / `${VAR:-默认}` / `${env:VAR}` / `${input:id}` / `${workspaceFolder}` 会展开；
+  缺变量会在面板上报出变量名；
+- 远程服务端要 OAuth 时，MCP 面板会出现「打开授权页」，点开登录（授权码 + PKCE），
+  回来即自动连上；工具需要更高权限（403 `insufficient_scope`）时会再次出现「追加授权」，
+  同意后自动重试那次调用；
+- 服务端的 `instructions` 会合并进系统提示；`mcp_list_resources` / `mcp_read_resource` /
+  `mcp_get_prompt` 让模型读资源和提示词模板；
+- 破坏性工具（按官方 annotations：没标只读的）执行前，MCP 面板会出确认卡片；
+  服务端发来的表单（elicitation）也会渲染成表单，URL 模式给链接；
+- 这些连接由服务端的一个共享 `MCPManager` 持有：切策略 / 新会话重建 Agent 不会断开。
+
+演示用的示例服务端（团队知识库，覆盖 MCP 2025-11-25 的 tools / resources / prompts /
+completion / logging / progress / tasks / sampling / elicitation / roots）：
+
+```bash
+# 只挂本地 stdio 的那一个
+MCP_WORKSPACE=1 OPENAI_API_KEY=sk-xxx node demo/server.js
+
+# 再加上带 OAuth 的远程那一个（示例配置里会出现 workspace-cloud，"打开授权页" 走的是
+# 服务端自己的 /mcp-oauth/callback 回调页）
+MCP_WORKSPACE=1 MCP_WORKSPACE_AUTH=1 OPENAI_API_KEY=sk-xxx node demo/server.js
+```
+
+| 环境变量 | 作用 |
+|---|---|
+| `MCP_WORKSPACE=1` | 启动示例服务端（随机端口，stdio 与 HTTP 都可用） |
+| `MCP_WORKSPACE_AUTH=1` | 示例服务端开启 OAuth；「填入示例」同时带上 `workspace-cloud` |
+| `MCP_WORKSPACE_PORT` | 固定示例服务端端口（默认随机） |
+| `MCP_SAMPLE_CLOUD=1` | 只把云端服务端放进示例配置（不含 auth 时连上即报错，用于看失败态） |
+
+也可以直接用命令行跑它：`node demo/mcp-servers/workspace-server.js`（stdio）、
+`--http [--auth]`（Streamable HTTP / legacy SSE）。
 
 ---
 
@@ -330,7 +408,14 @@ demo 会在每轮对话结束后展示当前 Agent 的 RuntimeHistory 轨道快�
 | GET/POST | `/strategy` | 查询 / 切换执行策略（react / plan_and_execute） |
 | GET | `/metrics` | 当前 Run 和 Session 的聚合指标 |
 | GET | `/context` | 当前 RuntimeHistory 轨道快照 |
-| GET | `/mcp-status` | 已挂载的 MCP server 状态 + 可用预设清单 |
+| GET | `/mcp-status` | MCP 状态：面板挂载的 server、配置式（`MCPManager`）的每个 server 及状态、待处理交互、预设清单 |
+| POST | `/mcp-config` | 贴配置接入，body `{ config }`（字符串或对象）；返回 `{ added, status, warnings }` 或 `{ error, variables }` |
+| GET | `/mcp-sample-config` | 一段可直接贴的 README 示例 |
+| GET | `/mcp-interactions` | 待用户处理的交互：elicitation 表单 / URL、破坏性工具确认 |
+| POST | `/mcp-respond` | 回答一个交互，body `{ id, approved }` 或 `{ id, action, content }` |
+| POST | `/mcp-remove` | 移除贴配置接入的服务端，body `{ name }`（不传则全部移除） |
+| GET | `/mcp-oauth/callback` | OAuth 回调页（`redirect_uri`）；按 `state` 路由到对应服务端 |
+| GET | `/mcp-status`（旧字段） | 仍包含 `connections` / `presets`，兼容原有前端与脚本 |
 | POST | `/mcp-connect` | 挂载 MCP server，body `{ preset }` 或完整 spec |
 | POST | `/mcp-disconnect` | 卸载 MCP server，body `{ name }`（不传则全卸） |
 | GET | `/mcp-tools` | 列出所有已挂载 MCP 工具（含 title/icons/outputSchema/execution/annotations/modelDescription，供浏览器端代理调用） |
@@ -397,6 +482,22 @@ agent 可能调几百次工具，无界数组会把内存和响应体一起撑�
 
 ---
 
+## 思考型模型（思考内容 / 思考强度）
+
+思考型模型（如 DeepSeek 的默认模型 `deepseek-flash`）返回的思维链会在两侧页面上以「思考 ·」块显示，
+SDK 自动把它带回后续请求，不需要配置。思考强度（`reasoning_effort`）可以这样设：
+
+| 位置 | 用法 |
+|---|---|
+| 环境变量 `REASONING_EFFORT` | 服务端 Agent 的初始值，如 `REASONING_EFFORT=high DEEPSEEK_API_KEY=sk-xxx node demo/server.js`；不设则不发送 |
+| `/` 设置抽屉「思考强度」 | 随时改，下一条消息生效，**不清空对话**（服务端 `POST /reasoning` 直接改 `agent.reasoningEffort`） |
+| `/browser` 设置抽屉「思考强度」 | 「连接并应用」时作为 `reasoningEffort` 传给浏览器端 Agent |
+
+取值各家不同（DeepSeek `low`/`high`/`max`、OpenAI `none`…`xhigh`、Kimi K3 `low`/`high`/`max`），
+选了供应商不支持的值，下一条消息会收到供应商的报错。
+
+---
+
 ## 上下文控制（窗口 / 压缩 / 输出预留）
 
 SDK 默认开启。设计说明见 [`docs/design/context-control.md`](../docs/design/context-control.md)。
@@ -452,9 +553,11 @@ OPENAI_API_KEY=sk-xxx node examples/subagents.js
 先在仓库根目录运行 `npm run build` 生成 `dist/lll-web-agent.js`。
 
 **`/chat` 不工作 / 提示没有 API Key**
-服务端 Agent 需要 `OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY`。浏览器端 Agent
-（`/browser`）不受影响，Key 在页面里填。用 OpenAI 兼容的代理/聚合服务时，
-服务端设 `LLM_URL=https://.../v1/chat/completions`，浏览器端填页面上的「自定义 API URL」。
+服务端 Agent 需要 `OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`ANTHROPIC_API_KEY` 或
+`OPENAI_RESPONSES_API_KEY` 之一。浏览器端 Agent（`/browser`）不受影响，Key 在页面里填。
+用 OpenAI 兼容的代理/聚合服务时，服务端设 `LLM_URL=https://.../v1/chat/completions`
+（OpenAI Responses 协议则设 `PROTOCOL=openai-responses` 且
+`LLM_URL=https://.../v1/responses`），浏览器端填页面上的「自定义 API URL」并选择对应协议。
 
 **端口 3000 被占用**
 server 会自动尝试 3001、3002……最多试 10 次。也可以用 `PORT=8080` 指定。

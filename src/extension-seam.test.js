@@ -58,7 +58,7 @@ const COMMON_FORBIDDEN_WIRE_PATTERNS = Object.freeze([
   },
   {
     label: 'direct supplier adapter import',
-    pattern: /(?:from\s+|import\s*\(\s*)['"][^'"]*protocols\/(?:openai-chat-completions|anthropic(?:\/|\.))[^'"]*['"]/,
+    pattern: /(?:from\s+|import\s*\(\s*)['"][^'"]*protocols\/(?:openai-chat-completions|anthropic(?:\/|\.)|openai-responses(?:\/|\.))[^'"]*['"]/,
   },
 ])
 
@@ -87,14 +87,15 @@ describe('extension fixture remains test-only and scope-limited', () => {
     assert.deepEqual(LLM_PROTOCOLS, [
       'openai-chat-completions',
       'anthropic-messages',
+      'openai-responses',
     ])
     assert.throws(
       () => normalizeProtocol(EXTENSION_SEAM_PROTOCOL),
-      /Expected one of: openai-chat-completions, anthropic-messages/,
+      /Expected one of: openai-chat-completions, anthropic-messages, openai-responses/,
     )
     assert.throws(
-      () => normalizeProtocol('openai-responses'),
-      /Expected one of: openai-chat-completions, anthropic-messages/,
+      () => normalizeProtocol('openai-responses-preview'),
+      /Expected one of: openai-chat-completions, anthropic-messages, openai-responses/,
     )
     assert.notStrictEqual(resolveProtocolAdapter(), extensionSeamAdapter)
 
@@ -176,6 +177,7 @@ describe('provider parsing dependency boundary', () => {
       { module: genericModule, source: 'if (line === "[DONE]") return' },
       { module: genericModule, source: 'import codec from "./protocols/openai-chat-completions.js"' },
       { module: genericModule, source: 'const codec = await import("./protocols/anthropic/index.js")' },
+      { module: genericModule, source: 'import codec from "./protocols/openai-responses/index.js"' },
     ]
     for (const { module, source } of forbiddenExamples) {
       assert.equal(

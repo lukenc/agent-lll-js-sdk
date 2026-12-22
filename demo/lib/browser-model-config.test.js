@@ -133,6 +133,58 @@ describe('browser demo model configuration helper', () => {
     assert.equal(JSON.stringify(agent.mainTarget).includes('session-key'), false)
   })
 
+  test('maps OpenAI Responses options only for the Responses protocol', () => {
+    const options = config.buildAgentModelOptions({
+      provider: 'openai',
+      protocol: config.OPENAI_RESPONSES_PROTOCOL,
+      model: 'gpt-responses-browser',
+      apiKey: 'session-key',
+      openaiResponsesStore: 'false',
+      openaiResponsesInclude: 'reasoning.encrypted_content, message.output_text.logprobs',
+      openaiResponsesReasoningSummary: 'concise',
+      anthropicVersion: 'should-not-map',
+    })
+    assert.equal(options.protocol, config.OPENAI_RESPONSES_PROTOCOL)
+    assert.equal(options.openaiResponsesStore, false)
+    assert.deepEqual(options.openaiResponsesInclude, [
+      'reasoning.encrypted_content',
+      'message.output_text.logprobs',
+    ])
+    assert.equal(options.openaiResponsesReasoningSummary, 'concise')
+    assert.equal(Object.hasOwn(options, 'anthropicVersion'), false)
+
+    const agent = new Agent({ ...options, context: { compaction: false } })
+    assert.deepEqual(agent.mainTarget, {
+      protocol: config.OPENAI_RESPONSES_PROTOCOL,
+      protocolOptions: {
+        store: false,
+        include: ['reasoning.encrypted_content', 'message.output_text.logprobs'],
+        reasoningSummary: 'concise',
+      },
+    })
+
+    const omitted = config.buildAgentModelOptions({
+      provider: 'openai',
+      protocol: config.OPENAI_RESPONSES_PROTOCOL,
+      model: 'gpt-responses-browser',
+      apiKey: 'session-key',
+      openaiResponsesStore: 'omit',
+      openaiResponsesReasoningSummary: 'omit',
+    })
+    assert.equal(Object.hasOwn(omitted, 'openaiResponsesStore'), false)
+    assert.equal(Object.hasOwn(omitted, 'openaiResponsesInclude'), false)
+    assert.equal(Object.hasOwn(omitted, 'openaiResponsesReasoningSummary'), false)
+
+    const ignored = config.buildAgentModelOptions({
+      provider: 'openai',
+      protocol: config.OPENAI_PROTOCOL,
+      model: 'gpt-chat',
+      apiKey: 'session-key',
+      openaiResponsesStore: 'false',
+    })
+    assert.equal(Object.hasOwn(ignored, 'openaiResponsesStore'), false)
+  })
+
   test('rejects putting a session credential in the endpoint URL', () => {
     assert.throws(() => config.buildAgentModelOptions({
       provider: 'anthropic',
@@ -205,6 +257,11 @@ test('browser page statically wires the helper, protocol, adapter bundle, and pr
   assert.match(html, /id="anthropicVersion"/)
   assert.match(html, /id="anthropicBeta"/)
   assert.match(html, /id="anthropicThinking"/)
+  assert.match(html, /value="openai-responses"/)
+  assert.match(html, /id="responsesOptions"/)
+  assert.match(html, /id="openaiResponsesStore"/)
+  assert.match(html, /id="openaiResponsesInclude"/)
+  assert.match(html, /id="openaiResponsesReasoningSummary"/)
   assert.match(html, /id="maxOutputTokens"/)
   assert.match(html, /gen_ai\.response\.request_id/)
 

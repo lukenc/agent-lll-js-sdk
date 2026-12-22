@@ -8,7 +8,7 @@
 
 ## 目录
 
-- [安装](#安装) · [快速开始](#快速开始) · [多模态（图片输入）](#多模态图片输入) · [流式对话](#流式对话) · [架构](#架构)
+- [安装](#安装) · [快速开始](#快速开始) · [线协议与协议适配器](#线协议与协议适配器) · [多模态（图片输入）](#多模态图片输入) · [流式对话](#流式对话) · [架构](#架构)
 - **核心模块**：[Agent 配置](#agent) · [Hooks](#hooks) · [IntentRecognizer](#intentrecognizer) ·
   [KnowledgeBase](#knowledgebase) · [ContextManager](#contextmanager) ·
   [Memory 策略](#memory-策略) · [RuntimeHistory 与轨道](#runtimehistory-与轨道) ·
@@ -80,6 +80,370 @@ const agent = new Agent({
 const reply = await agent.chat('分析项目架构并找出潜在问题')
 ```
 
+## 线协议与协议适配器
+
+SDK 把调用目标拆成四个彼此独立的维度：
+
+| 维度 | 选项 | 作用 |
+|------|------|------|
+| 供应商 | `provider` / `simpleProvider` | 只选择默认 URL；`registerProvider()` 也只注册 URL |
+| 模型 | `model` / `simpleModel` | 发送给端点的模型标识，不决定协议 |
+| 端点 | `url` / `simpleUrl` | 覆盖供应商的默认 URL，不决定协议 |
+| 线协议 | `protocol` / `simpleProtocol` | 决定认证 header、请求 JSON、响应 JSON 与 SSE 语义 |
+
+当前公开协议值：
+
+```js
+import {
+  OPENAI_CHAT_COMPLETIONS_PROTOCOL, // 'openai-chat-completions'
+  ANTHROPIC_MESSAGES_PROTOCOL,      // 'anthropic-messages'
+  OPENAI_RESPONSES_PROTOCOL,        // 'openai-responses'
+  LLM_PROTOCOLS,                    // 上面三个值的冻结数组
+} from 'lll-web-agent'
+```
+
+`protocol` 未配置时始终使用 `'openai-chat-completions'`。SDK 不会根据 `provider`、`model`
+或 URL 猜协议。因此：
+
+- `provider: 'anthropic'` **只**把默认 URL 设为 `https://api.anthropic.com/v1/messages`；
+  调用 Claude 原生 Messages API 还必须显式设置 `protocol: 'anthropic-messages'`。
+- `provider: 'openai-responses'` **只**把默认 URL 设为
+  `https://api.openai.com/v1/responses`；调用 OpenAI Responses API 还必须显式设置
+  `protocol: 'openai-responses'`。同理，`provider: 'openai'` + `protocol: 'openai-responses'`
+  且未设置 `url` 时，默认 URL 会推导为 `/v1/responses`（见 demo 配置层）。
+- 只写 `provider: 'anthropic'` 或 `provider: 'openai-responses'` 而不设 `protocol`，会继续
+  发送 OpenAI Chat Completions 形状，通常会被对应端点拒绝。
+
+未知协议会在 HTTP 请求前抛 `TypeError`，错误信息列出当前三个可选值。
+
+### Node 安全配置
+
+API key 从环境变量读取，模型名也由部署环境明确提供。不要把 key 写进源码、配置文件、URL、
+日志或 telemetry：
+
+```js
+import {
+  Agent,
+  ANTHROPIC_MESSAGES_PROTOCOL,
+  DEFAULT_ANTHROPIC_VERSION,
+} from 'lll-web-agent'
+
+const apiKey = process.env.ANTHROPIC_API_KEY
+const model = process.env.ANTHROPIC_MODEL
+if (!apiKey || !model) {
+  throw new Error('ANTHROPIC_API_KEY and ANTHROPIC_MODEL are required')
+}
+
+const agent = new Agent({
+  provider: 'anthropic',
+  apiKey,
+  model,
+  protocol: ANTHROPIC_MESSAGES_PROTOCOL,
+  anthropicVersion: DEFAULT_ANTHROPIC_VERSION,
+  context: { maxOutputTokens: 4096 },
+})
+
+console.log(await agent.chat('用一句话说明今天要处理的事项'))
+```
+
+Node 请求发送 `x-api-key` 与 `anthropic-version`，不发送
+`anthropic-dangerous-direct-browser-access`。SDK 的错误和 telemetry 会清洗凭据，但宿主仍应
+避免记录 Agent 构造参数、请求 headers 或完整请求体。
+
+### 浏览器直连
+
+浏览器直连会把 API key 交给当前页面和它加载的脚本，只适合用户明确知情的本地工具或受控页面。
+下面的例子只把 key 放在当前页面内存中，创建 Agent 后立即清空输入框，并从自己控制的
+路径加载已审计、已固定版本的 bundle；不要引入能读取页面内存的第三方脚本，也不要把 key 写入
+`localStorage`、`sessionStorage`、IndexedDB、URL、日志或 analytics：
+
+```html
+<script src="/assets/lll-web-agent.min.js"></script>
+<input id="anthropic-key" type="password" autocomplete="off" placeholder="Anthropic API key">
+<input id="anthropic-model" autocomplete="off" placeholder="Claude model id">
+<button id="send">发送</button>
+<pre id="answer"></pre>
+<script>
+  const keyInput = document.querySelector('#anthropic-key')
+  const modelInput = document.querySelector('#anthropic-model')
+  const answer = document.querySelector('#answer')
+
+  document.querySelector('#send').addEventListener('click', async () => {
+    const apiKey = keyInput.value
+    const model = modelInput.value.trim()
+    if (!apiKey || !model) throw new Error('API key and model are required')
+
+    const agent = new LllWebAgent.Agent({
+      provider: 'anthropic',
+      apiKey,
+      model,
+      protocol: LllWebAgent.ANTHROPIC_MESSAGES_PROTOCOL,
+    })
+    keyInput.value = ''
+    answer.textContent = await agent.chat('你好，请确认连接正常')
+  })
+</script>
+```
+
+当 SDK 检测到带有效 `Origin` 的浏览器 Anthropic 请求时，会自动添加
+`anthropic-dangerous-direct-browser-access: true`；Node 请求省略该 header。这个 header
+只声明调用者理解浏览器直连风险，不会隐藏 key。浏览器还可能被 Anthropic 的组织、workspace
+或 CORS 策略拒绝。遇到此类拒绝时，改用服务端 `Agent`，让浏览器只调用自己的后端，API key
+只留在服务端环境变量中。
+
+### 主模型与 sidecar 协议选项
+
+`protocolOptions` 是由所选协议 adapter 独占解释的普通对象。URL、API key 和 model 不属于
+该对象。主模型与意图识别、摘要、skill 过滤等 sidecar 的相关选项如下：
+
+| 主模型选项 | sidecar 选项 | 默认与行为 |
+|------|------|------|
+| `provider` | `simpleProvider` | sidecar 默认沿用主供应商/URL；只影响默认端点 |
+| `apiKey` | `simpleApiKey` | sidecar 默认沿用主 key；凭据不进入 ProtocolTarget |
+| `model` | `simpleModel` | sidecar 默认沿用主模型 |
+| `url` | `simpleUrl` | sidecar 默认沿用主 URL |
+| `protocol` | `simpleProtocol` | 主模型默认 OpenAI Chat；sidecar 默认继承主协议 |
+| `protocolOptions` | `simpleProtocolOptions` | 选中 adapter 的通用配置对象 |
+| `anthropicVersion` | `simpleAnthropicVersion` | `protocolOptions.version` 的 Anthropic convenience alias |
+| `anthropicBeta` | `simpleAnthropicBeta` | `protocolOptions.beta` 的 Anthropic convenience alias |
+| `anthropicThinking` | `simpleAnthropicThinking` | `protocolOptions.thinking` 的 Anthropic convenience alias |
+
+Anthropic adapter 当前解释以下 `protocolOptions`：
+
+```js
+const agent = new Agent({
+  // endpoint + model + credential
+  provider: 'anthropic',
+  apiKey: process.env.ANTHROPIC_API_KEY,
+  model: process.env.ANTHROPIC_MODEL,
+
+  // main protocol target
+  protocol: 'anthropic-messages',
+  protocolOptions: {
+    version: '2026-10-21',
+    beta: ['feature-a', 'feature-b'],
+    thinking: { type: 'adaptive', display: 'summarized' },
+  },
+
+  // sidecar endpoint + protocol target
+  simpleProvider: 'anthropic',
+  simpleApiKey: process.env.ANTHROPIC_SIDECAR_API_KEY,
+  simpleModel: process.env.ANTHROPIC_SIDECAR_MODEL,
+  simpleProtocol: 'anthropic-messages',
+  simpleProtocolOptions: {
+    version: '2026-10-21',
+    beta: ['feature-a'],
+    thinking: { type: 'disabled' },
+  },
+})
+```
+
+也可以用同表中的 convenience options 代替 `version`、`beta`、`thinking`。两种写法同时出现时，
+规范化后的值必须相同，否则构造期抛 `TypeError`。`anthropicBeta` 接受非空字符串或非空字符串
+数组；SDK 会 trim、按首次出现去重，再用逗号连接为 `anthropic-beta` header。
+
+`simpleProtocol` 未配置时继承主协议，与 `simpleProvider`、`simpleModel`、`simpleUrl` 是否改变
+无关。如果主模型使用 Anthropic、sidecar 改到 OpenAI 兼容端点，必须同时显式设置
+`simpleProtocol: 'openai-chat-completions'`；反向切换同理。同为 Anthropic 协议时，sidecar
+默认只继承主模型的 version 和 beta，不继承主模型的 `reasoningEffort` 或 thinking；需要
+thinking 时用 `simpleAnthropicThinking` 或 `simpleProtocolOptions.thinking` 单独开启。
+
+### Anthropic 请求参数
+
+- **版本**：SDK 默认 `anthropic-version: 2026-10-21`；用 `anthropicVersion` 或
+  `protocolOptions.version` 覆盖。`DEFAULT_ANTHROPIC_VERSION` 公开导出当前默认值。
+- **输出上限**：Anthropic Messages 的 `max_tokens` 必填。显式配置
+  `context.maxOutputTokens` 时使用该值；未配置时协议默认发送 `4096`。OpenAI Chat 路径仍只在
+  显式配置输出上限时发送对应字段。
+- **sampling 字段**：`2026-10-21` 不接受 `temperature`、`top_p`、`top_k`。Anthropic
+  adapter 会省略这些字段；`Agent.temperature` 仍只影响 OpenAI Chat 路径。
+- **effort**：主模型的非空 `reasoningEffort` 映射为顶层
+  `output_config: { effort: value }`。不会发送顶层 `effort` 或 OpenAI 的
+  `reasoning_effort`。SDK 只校验它是非空字符串，具体值由 Anthropic 校验；sidecar 默认不发。
+- **thinking**：未配置时省略，让模型使用默认行为。支持
+  `{ type: 'adaptive', display? }`、`{ type: 'enabled', budget_tokens, display? }`、
+  `{ type: 'between_tools' }` 与 `{ type: 'disabled' }`；`display` 只能是
+  `'summarized'` 或 `'omitted'`。`enabled.budget_tokens` 必须是大于等于 1024 且小于
+  `max_tokens` 的安全整数。具体模型是否支持某个模式由 Anthropic API 判断。
+
+### 消息、工具、图片与 thinking replay
+
+| 能力 | Anthropic Messages 行为 |
+|------|------|
+| system | 前导 conversation-scope system envelope 按顺序进入顶层 `system`；`2026-10-21` 下的非前导 system 消息保留在 `messages` 原位置；相邻可合并同 role 消息只合并内容块，不重排文本 |
+| tools | 现有 `Tool_Def` 映射为 `{ name, description, input_schema }`；`tool_use` / `tool_result` 保持 id、参数和顺序，并行结果聚合到同一个后续 user turn；hooks、spill 与工具 telemetry 继续生效 |
+| vision | 继续使用 `vision: true`、`imagePart` 与 `contentResult`；data URL 转 base64 source，HTTP(S) URL 转 URL source，工具图片留在配对的 `tool_result`；assistant/system 图片在 HTTP 前拒绝 |
+| thinking | `thinking` 与 `redacted_thinking` 块按原值、块边界和顺序保存在不透明 `provider_state` 中并回传；`reasoningText(message)` 只返回可见 thinking 文本，不暴露 signature 或 redacted data |
+| stream | `Agent.stream()` 解析 Anthropic 具名 SSE，继续产出既有 `delta`、`reasoning`、`tool_start`、`tool_end`、`done` 等事件；缺少 `message_stop` 时抛 `LlmStreamIncompleteError` |
+| usage | `input_tokens` 是 Anthropic 的 input、cache creation input、cache read input 之和；另投影 `output_tokens`、`cached_tokens` 与可用的 thinking token 数，不重复把 cache token 加入 token 锚 |
+| errors | 非 2xx 和流内 error 都抛 `LlmApiError`；保留兼容的 `status`、已清洗 `body`、已清洗 `headers`，并可带 `type`、`requestId`、`protocol`；凭据、base64、thinking signature 与 redacted data 不进入错误文本 |
+| telemetry | `llm.call` 的 `gen_ai.system` 固定为 `anthropic`，即使使用自定义 URL；请求/响应模型、归一化终态、usage、耗时和 trace 字段沿用现有结构，可用 request id 进入 `gen_ai.response.request_id` |
+
+Anthropic thinking replay 会校验它之前实际发送的 system、tools 和历史前缀。摘要、裁剪、动态工具
+或图片投影如果无法同时保持前缀完整性、token 预算与 tool-call 配对，请求会在 HTTP 前失败，
+而不是发送一条可能被供应商拒绝或误解的历史。
+
+usage、telemetry 与 request id 可从现有事件和指标接口读取。成功响应的 request id 是可选字段；
+`Agent.stream()` 的 `done` 事件本身不新增 request-id 字段：
+
+```js
+agent.on('llm.call', event => {
+  const requestId = event['gen_ai.response.request_id'] // 可能不存在
+  const usage = {
+    input: event['gen_ai.usage.input_tokens'],
+    output: event['gen_ai.usage.output_tokens'],
+    cached: event['gen_ai.usage.cached_tokens'],
+    reasoning: event['gen_ai.usage.reasoning_tokens'],
+  }
+  console.log({ requestId, usage }) // 不要把 API key 或请求 headers 传给日志系统
+})
+
+await agent.chat('执行任务')
+console.log(agent.getLastRunMetrics())
+console.log(agent.getSessionMetrics())
+```
+
+重试优先遵守 Anthropic 的 `x-should-retry`，其次沿用网络错误、408、409、429、5xx 与
+`retry-after` 的有界重试规则。流已经向调用方产生增量后不会自动重放。AbortSignal 在连接和读取
+期间中止请求。
+
+> `syncChat`、`streamChat`、`streamChatIter` 是保留 OpenAI body / `choices` 形状的公共低层
+> 兼容 facade。当前实现只接受默认 OpenAI Chat 协议；传
+> `protocol: 'anthropic-messages'` 或 `protocol: 'openai-responses'` 会在请求前抛 `TypeError`。
+> 原生 Anthropic / OpenAI Responses 调用请使用 `Agent`（包括 ReAct、Plan-and-Execute、sidecar、
+> subagent 与 MCP sampling 的内部协议中立路径）。
+
+### 从 OpenAI-only 配置迁移
+
+1. **既有调用无需修改。** 不提供协议选项时，OpenAI、DeepSeek、Qwen、Moonshot、Zhipu、
+   X-Grok、Xiaomi 与自定义 OpenAI 兼容端点继续使用 `'openai-chat-completions'`。
+2. **Claude 原生端点要显式选协议。** 在原配置上同时设置 `provider: 'anthropic'` 与
+   `protocol: 'anthropic-messages'`，并从环境或页面临时输入提供 Anthropic key 与模型名。
+3. **自定义网关分别配置 URL 和协议。** `url` 指向网关的 Messages 路径，`protocol` 仍设为
+   `'anthropic-messages'`；自定义 URL 不会改变 telemetry 中的 Anthropic 身份。
+4. **逐项迁移请求参数。** 输出上限移到 `context.maxOutputTokens`；保留
+   `reasoningEffort`，但它会映射为 `output_config.effort`；不要依赖 Anthropic 路径发送
+   `temperature`、`top_p`、`top_k`、`reasoning_effort` 或 `stream_options`。
+5. **检查 sidecar。** sidecar 默认继承主协议。如果它使用不同供应商或兼容网关，请显式设置
+   `simpleProtocol`，并按需设置 `simpleProtocolOptions` 或 `simpleAnthropic*` aliases。
+6. **保留现有工具与多模态 API。** `Tool_Def`、`imagePart`、`contentResult`、memory、hooks 和
+   Agent 公共 stream 事件不需要改成 Anthropic / Responses wire 形状。
+7. **OpenAI Responses 同样显式选协议。** 设置 `protocol: 'openai-responses'`（或
+   `provider: 'openai-responses'` + 显式协议）并把 `url` 指向网关的 `/v1/responses`；用
+   `protocolOptions` 传 `store`、`include`、`text`、`serverTools` 等 Responses 专属字段，
+   `reasoningEffort` 映射为 `reasoning.effort`，输出上限仍走 `context.maxOutputTokens`。
+
+### OpenAI Responses 协议
+
+`protocol: 'openai-responses'` 把协议中立的 `ModelRequest` / `ModelTurnResult` 编码为
+OpenAI Responses API（`POST /v1/responses`），并把响应与具名 SSE 事件还原为 Agent 公共模型。
+认证使用 `Authorization: Bearer <apiKey>`，Node 与浏览器一致；浏览器直连同样需要用户明确知情。
+
+#### Responses 选项
+
+`protocolOptions` 由 Responses adapter 独占解释，全部字段可选：
+
+| 字段 | 映射 | 说明 |
+|------|------|------|
+| `store` | `store` | 是否允许服务端存储响应；跨轮回放不依赖服务端存储，建议显式 `false` |
+| `include` | `include` | 字符串或字符串数组；例如 `['reasoning.encrypted_content']` |
+| `reasoningSummary` | `reasoning.summary` | `'auto'` / `'concise'` / `'detailed'`；与 `reasoningEffort` 一起决定 `reasoning` 对象 |
+| `parallelToolCalls` | `parallel_tool_calls` | 仅在请求带本地工具时发送 |
+| `truncation` | `truncation` | `'auto'` / `'disabled'` |
+| `serviceTier` | `service_tier` | 非空字符串 |
+| `metadata` | `metadata` | 字符串到字符串的普通对象 |
+| `promptCacheKey` | `prompt_cache_key` | 非空字符串 |
+| `safetyIdentifier` | `safety_identifier` | 非空字符串 |
+| `user` | `user` | 非空字符串 |
+| `topP` | `top_p` | 0 到 1 的有限数 |
+| `text` | `text` | 普通对象，例如 `{ format: { type: 'json_schema', name, schema, strict } }` |
+| `maxToolCalls` | `max_tool_calls` | 正整数 |
+| `serverTools` | `tools` 追加项 | 服务端工具定义数组（如 `[{ type: 'web_search' }]`）；每项必须有非空 `type`，不接受 `'function'`（本地工具走 `tools`） |
+
+Convenience aliases：`openaiResponsesStore`、`openaiResponsesInclude`、
+`openaiResponsesReasoningSummary`（主模型与 `simpleOpenaiResponses*` sidecar 形式）。
+与对应 `protocolOptions` 同时出现时必须语义一致，否则构造期抛 `TypeError`。
+
+sidecar 默认只继承 `store`、`truncation`、`serviceTier`（传输/存储层选项），不继承
+`serverTools`、`text`、`metadata` 等任务级选项；subagent 与 MCP sampling 继承全部选项。
+`simpleProtocol` 不自动推断，跨协议切换时需显式设置。
+
+#### Responses 请求、响应与流
+
+| 能力 | OpenAI Responses 行为 |
+|------|------|
+| system / instructions | 前导 system/developer 文本合并为顶层 `instructions`；非前导 system 消息留在 `input` 原位置。instructions 中出现图片会在 HTTP 前抛 `UnsupportedContentError` |
+| messages | user/system 文本用 `input_text`，assistant 文本用 `output_text`；图片使用 `input_image`（data URL 或 HTTP(S) URL，格式校验与多模态入口一致）；assistant 图片在 HTTP 前拒绝 |
+| tools | 本地 `Tool_Def` 映射为扁平 `{ type: 'function', name, description, parameters }`；`tool_choice`、`parallel_tool_calls` 只在有工具时发送 |
+| tool calls / outputs | assistant 的 `tool_calls` 编成 `function_call`（`call_id`、`name`、`arguments`），工具结果编成 `function_call_output`（纯文本字符串，图文数组保留 `input_text` / `input_image`）；`isError` 不单独传输 |
+| generation | `context.maxOutputTokens` 显式配置时发送 `max_output_tokens`（不替用户决定默认上限）；`temperature`、`topP` 直接映射；`stopSequences` 不发送 |
+| reasoning | 非空 `reasoningEffort` 映射为 `reasoning.effort`，`reasoningSummary` 映射为 `reasoning.summary`；两者都没有时省略 `reasoning`。sidecar 默认不发 effort |
+| structured output | 通过 `protocolOptions.text.format` 发送，例如 `json_schema` |
+| server tools | 通过 `protocolOptions.serverTools` 追加，如 `web_search`；返回的 `web_search_call` 等 item 作为不透明输出项原样保留并在后续轮次回放 |
+| output items | `message`（`output_text` / `refusal`）、`function_call`、`reasoning`（`summary` / `content` / `encrypted_content`）与未知服务端工具 item 都按 1:1 归一化为协议中立 items；畸形 `function_call` 退化为不透明项 |
+| provider replay | 使用无状态全历史回放：原始 output items（含 `reasoning` 的加密内容与签名）保存在不透明 `provider_state`（kind `openai-responses-output-items`）中，下一轮原样作为 `input` 回放；不依赖 `store` 或 `previous_response_id`。回放前校验输出项形状与所在消息位置，不合法时在 HTTP 前抛 `LlmProtocolAdaptationError`（`openai_responses_invalid_provider_replay`） |
+| reasoning 可见文本 | `reasoningText(message)` 优先取 `summary_text`，否则取 `reasoning_text`；绝不暴露 `encrypted_content` |
+| stream | `Agent.stream()` 解析 Responses 具名 SSE：`response.created` / `in_progress` / `output_item.added` / `content_part.*` / `output_text.delta` / `refusal.delta` / `function_call_arguments.delta` / `reasoning_summary_text.delta` / `reasoning_text.delta` / `output_item.done` / 终态 `response.completed` / `incomplete` / `failed` / `cancelled` 等，产出既有 `delta`、`reasoning`、`tool_start`、`tool_end`、`done` 事件；未知具名事件与 `[DONE]` 忽略，EOF 缺少终态抛 `LlmStreamIncompleteError`，流内 `error` 事件抛已清洗的 `LlmApiError` |
+| usage | `input_tokens` / `output_tokens` 直接投影，`input_tokens_details.cached_tokens` 与 `output_tokens_details.reasoning_tokens` 分别投影，不把缓存 token 重复加入 token 锚 |
+| errors | 非 2xx 与流内 error 抛 `LlmApiError`（Responses 专属子类保留 `status`、`type`、`code`、`param`、`requestId`、`protocol: 'openai-responses'` 与清洗后的 headers）；错误文本清洗 Bearer、key、base64、data URL 与 `encrypted_content` |
+| telemetry | `llm.call` 的 `gen_ai.system` 固定为 `openai`；请求/响应模型、归一化终态、usage、耗时、request id 沿用现有结构 |
+
+Responses 当前不实现 `previous_response_id` / Conversations 服务端续写、background mode、WebSocket
+mode、Realtime 与完整服务端工具执行框架；运行时只执行本地函数工具，服务端工具由供应商执行并
+以不透明输出项保留。`syncChat` / `streamChat` / `streamChatIter` 兼容 facade 同样只接受默认
+OpenAI Chat 协议，传 `protocol: 'openai-responses'` 会在请求前抛 `TypeError`。
+
+```js
+import { Agent, OPENAI_RESPONSES_PROTOCOL } from 'lll-web-agent'
+
+const agent = new Agent({
+  provider: 'openai-responses',
+  apiKey: process.env.OPENAI_RESPONSES_API_KEY,
+  model: process.env.OPENAI_RESPONSES_MODEL,
+  protocol: OPENAI_RESPONSES_PROTOCOL,
+  protocolOptions: {
+    store: false,
+    include: ['reasoning.encrypted_content'],
+    reasoningSummary: 'auto',
+  },
+  reasoningEffort: 'medium',
+  context: { maxOutputTokens: 4096 },
+})
+```
+
+自定义兼容网关（例如自建代理站）：`url` 指向 `<gateway>/v1/responses`，`protocol` 仍为
+`'openai-responses'`，`model` 使用网关支持的模型名；`provider` 只影响默认 URL 与
+telemetry 的系统标识，不会猜协议。
+
+### 官方资料
+
+Anthropic：
+
+- [Messages API](https://platform.claude.com/docs/en/api/messages)
+- [Streaming Messages](https://platform.claude.com/docs/en/build-with-claude/streaming)
+- [Tool use](https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview)
+- [API versioning](https://platform.claude.com/docs/en/api/versioning)
+- [Migrating to API version 2026-10-21](https://platform.claude.com/docs/en/api/migration-2026-10-21)
+- [Effort configuration](https://platform.claude.com/docs/en/build-with-claude/effort)
+- [Per-message effort and mid-conversation system messages](https://platform.claude.com/docs/en/build-with-claude/effort-per-message)
+- [Thinking with tools](https://platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows)
+- [Preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking)
+- [Prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)
+- [Authentication and browser requests](https://platform.claude.com/docs/en/manage-claude/authentication)
+- [Vision](https://platform.claude.com/docs/en/build-with-claude/vision)
+- [API errors](https://platform.claude.com/docs/en/api/errors)
+
+OpenAI Responses：
+
+- [Responses create reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
+- [Conversation state](https://developers.openai.com/api/docs/guides/conversation-state?api-mode=responses)
+- [Function calling](https://developers.openai.com/api/docs/guides/function-calling)
+- [Tools](https://developers.openai.com/api/docs/guides/tools?api-mode=responses)
+- [Reasoning](https://developers.openai.com/api/docs/guides/reasoning)
+- [Streaming events](https://developers.openai.com/api/reference/resources/responses/streaming-events)
+
+以上官方资料均经改写归纳，未复制原文。
+
 ## 多模态（图片输入）
 
 模型能看图时，构造 Agent 传 `vision: true`，消息改用 OpenAI content parts：
@@ -111,6 +475,31 @@ const screenshot = defineTool({
 - 摘要、意图识别等只收文本，看到的是 `[image png 1024×768 #a1b2c3d4]` 这样的占位。
 - `plan_and_execute` 策略本版不支持图片。
 - 完整示例：`examples/multimodal.js`；机制说明：[docs/design/multimodal.md](docs/design/multimodal.md)。
+
+## 思考型模型
+
+思考型模型会在 assistant 消息上返回思维链，并要求后续请求原样带回（DeepSeek 在请求带工具时缺失直接 400）。
+字段名各家不同：DeepSeek / Kimi / MiMo / Qwen / GLM 用 `reasoning_content`，OpenRouter、vLLM、Groq、Ollama 等用
+`reasoning`。SDK 自动处理：两个都认，随 assistant 按原名写进 memory，下一次请求按原名带回，不需要任何配置。
+流式时以 `{ type: 'reasoning' }` 事件吐出；读 memory 里的思考文本用 `reasoningText(message)`，不必关心字段名。
+
+思考强度用 `reasoningEffort` 控制。OpenAI 兼容协议发送 `reasoning_effort`；Anthropic
+Messages 发送顶层 `output_config.effort`，OpenAI Responses 发送 `reasoning.effort`，详见[线协议与协议适配器](#线协议与协议适配器)：
+
+```js
+const agent = new Agent({
+  provider: 'deepseek',
+  apiKey: process.env.DEEPSEEK_API_KEY,
+  model: 'deepseek-flash',
+  reasoningEffort: 'high',      // 作为 reasoning_effort 发给主模型；不配置则不发
+})
+agent.reasoningEffort = 'max'   // 运行时可改，下一次请求生效；设 null 停止发送
+```
+
+- 取值各家不同（OpenAI `none`…`xhigh`、DeepSeek `low`/`high`/`max`、Kimi K3 `low`/`high`/`max`），SDK 只校验是非空字符串，取值由供应商校验。
+- 只发给主模型（ReAct 与 `plan_and_execute` 的每次调用）；意图识别、摘要等 sidecar 调用不发。
+- 子 Agent 在同模型同端点时继承；`subagents.modelAliases.<别名>.reasoningEffort` 可显式指定（`null` = 不发）。
+- 完整示例：`examples/reasoning.js`；机制说明：[docs/design/reasoning.md](docs/design/reasoning.md)。
 
 ## 流式对话
 
@@ -174,13 +563,22 @@ const agent = new Agent({ ..., validateStreamCompletion: false })
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
-| `provider` | (必需) | 供应商: openai, deepseek, qwen, moonshot, zhipu, x-grok |
+| `provider` | (必需) | 供应商/默认 URL：openai, openai-responses, deepseek, anthropic, qwen, moonshot, zhipu, x-grok, xiaomi |
 | `apiKey` | (必需) | API Key |
 | `model` | `'gpt-4'` | 模型名称 |
-| `url` | 按 `provider` 推导 | 自定义 API URL（OpenAI 兼容端点） |
+| `url` | 按 `provider` 推导 | 自定义 API URL；只覆盖端点，不改变协议 |
+| `protocol` | `'openai-chat-completions'` | 线协议：`'openai-chat-completions'`、`'anthropic-messages'` 或 `'openai-responses'` |
+| `protocolOptions` | `{}` | 所选协议 adapter 独占解释的普通对象 |
+| `anthropicVersion` | `'2026-10-21'` | Anthropic `protocolOptions.version` convenience alias |
+| `anthropicBeta` | 不发送 | Anthropic beta 字符串或字符串数组 convenience alias |
+| `anthropicThinking` | 不发送 | Anthropic thinking tagged union convenience alias |
+| `openaiResponsesStore` | 不发送 | Responses `protocolOptions.store` convenience alias |
+| `openaiResponsesInclude` | 不发送 | Responses `protocolOptions.include` convenience alias |
+| `openaiResponsesReasoningSummary` | 不发送 | Responses `protocolOptions.reasoningSummary` convenience alias |
 | `systemPrompt` | `'You are a helpful assistant.'` | 系统提示词 |
 | `tools` | `[]` | 工具列表（`defineTool` 产出的 Tool_Def） |
 | `temperature` | `0.6` | 温度（Agent 场景建议 0.5-0.7，兼顾工具调用稳定性与对话自然度） |
+| `reasoningEffort` | 不发送 | 主模型思考强度：OpenAI 兼容协议发 `reasoning_effort`，Anthropic Messages 发 `output_config.effort`，OpenAI Responses 发 `reasoning.effort` |
 | `maxRounds` | `300` | 最大 ReAct 轮次 |
 
 **Runtime 管线**
@@ -215,8 +613,16 @@ const agent = new Agent({ ..., validateStreamCompletion: false })
 |------|--------|------|
 | `simpleModel` | 回退到 `model` | 简单任务模型名 |
 | `simpleApiKey` | 回退到 `apiKey` | 简单任务模型的 API Key |
-| `simpleProvider` | 回退到 `provider` | 简单任务模型的供应商 |
+| `simpleProvider` | 回退到 `provider` | 简单任务模型的供应商，只选择默认 URL |
 | `simpleUrl` | 回退到 `url` | 简单任务模型的自定义 URL |
+| `simpleProtocol` | 回退到 `protocol` | sidecar 线协议，不根据 simple provider/model/URL 推断 |
+| `simpleProtocolOptions` | 从主 target 派生 | sidecar 协议配置；Anthropic 默认只继承 version/beta，Responses 默认只继承 store/truncation/serviceTier |
+| `simpleAnthropicVersion` | 继承/协议默认 | sidecar Anthropic version convenience alias |
+| `simpleAnthropicBeta` | 继承/不发送 | sidecar Anthropic beta convenience alias |
+| `simpleAnthropicThinking` | 不继承 | sidecar 独立 thinking convenience alias |
+| `simpleOpenaiResponsesStore` | 继承/协议默认 | sidecar Responses store convenience alias |
+| `simpleOpenaiResponsesInclude` | 不继承 | sidecar Responses include convenience alias |
+| `simpleOpenaiResponsesReasoningSummary` | 不继承 | sidecar Responses reasoningSummary convenience alias |
 
 > `simpleModel` 同时是 subagent 系统 `fast` 别名的来源，见 [模型别名](#模型别名)。
 
@@ -711,13 +1117,181 @@ const owner = payload.agentId ?? 'main'
 ## MCP Client（Model Context Protocol）
 
 接入社区 MCP Server（filesystem / github / postgres / playwright / slack / jira / notion …）
-不需要写胶水代码。`createMCPClient(options)` 返回的 `listTools()` 结果形状与
-`defineTool` 完全一致，直接塞进 `new Agent({ tools: [...] })`。
+不需要写胶水代码。实现遵循 [MCP 2025-11-25 规范](https://modelcontextprotocol.io/specification/2025-11-25/index)
+（兼容 2025-06-18 / 2025-03-26 / 2024-11-05），并用官方 SDK 写的服务端做互通测试；
+零新增 runtime 依赖。
 
-实现遵循 [MCP 2025-11-25 规范](https://modelcontextprotocol.io/specification/2025-11-25/index)，
-零新增 runtime 依赖（只用 Node 18+ 内置 `child_process` / `fetch` / `http`）。
+### 贴一段配置就能用（`mcpServers`）
 
-### 基础用法（stdio 子进程 MCP Server）
+把 MCP Server README 里那段配置原样交给 Agent —— `mcpServers` JSON、VS Code 的
+`servers`、带注释 / 尾逗号的 JSONC、只有 `"name": {...}` 的片段，甚至**整段 Markdown**
+（自动从代码块里找配置）都行：
+
+```js
+import { Agent } from 'lll-web-agent'
+
+const agent = new Agent({
+  provider: 'openai',
+  apiKey: process.env.OPENAI_API_KEY,
+  mcpServers: `
+    {
+      "mcpServers": {
+        "github": {
+          "command": "npx",
+          "args": ["-y", "@modelcontextprotocol/server-github"],
+          "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "\${GITHUB_TOKEN}" }
+        },
+        "linear": { "url": "https://mcp.linear.app/mcp" }
+      }
+    }`,   // 模板字符串里写 \${...} 才能把 ${GITHUB_TOKEN} 原样留给配置展开；从文件读入则无需转义
+})
+
+await agent.chat('列出我在 GitHub 上最近的 PR')   // 首次对话前自动连接全部服务端
+console.log(agent.mcp.status())                   // 每个服务端：connected / auth_required / failed …
+await agent.closeMCPClients()
+```
+
+各家写法的差异都会抹平：
+
+| 写法 | 来源 |
+|---|---|
+| `command` + `args` + `env` / `cwd` | 通用（stdio） |
+| `type: 'http' \| 'sse' \| 'stdio'`、`url`、`headers` | Claude Code / VS Code / Cursor |
+| 只有 `url`（自动判断传输：先 Streamable HTTP，4xx 退回 SSE） | 多数客户端 |
+| `serverUrl` / `httpUrl` | Windsurf / Gemini CLI |
+| `command` 为数组、`environment`、`type: 'local' \| 'remote'` | opencode |
+| `disabled` / `enabled: false`、`autoApprove` / `alwaysAllow`、`disabledTools` | Cline / Roo |
+| `includeTools` / `excludeTools`、`trust`、`timeout` | Gemini CLI |
+| `inputs` + `${input:id}` | VS Code |
+
+变量展开：`${VAR}`、`${VAR:-默认值}`、`${env:VAR}`、`${input:id}`（取值由 `mcp.config.inputs`
+或 `mcp.config.resolveInput` 提供）、`${workspaceFolder}`、`${userHome}`。缺变量时报
+`MCPConfigError`（只列变量名，不带值）；README 里没替换的 `<YOUR_TOKEN>` 之类占位符会出现在
+`agent.mcp.warnings` 里。stdio 的 `env` 是**叠加**在继承的环境上（不会弄丢 PATH）。
+
+`mcp` 选项（都可省略）：
+
+```js
+new Agent({
+  mcpServers: config,
+  mcp: {
+    oauth: { redirectUrl, loopback, clientName, clientMetadataUrl, storage, onAuthorizationUrl },  // 见「认证」
+    approval: { policy: 'destructive', approve: async ({ serverName, rawName, args, annotations }) => true },
+    sampling: true,                  // 用 Agent 自己的模型响应服务端的 sampling 请求（含带工具的 sampling）
+    approveSampling: async (params) => true,
+    elicitation: async (req) => ({ action: 'accept', content: { ... } }),   // 服务端要用户填表 / 打开链接
+    elicitationModes: ['form', 'url'],
+    roots: ['/path/to/project'],     // 告诉服务端可操作的目录
+    onLog: (msg) => {}, logLevel: 'info',      // notifications/message
+    onProgress: ({ progress, total, message, toolName }) => {},
+    reconnect: { initialDelayMs: 1000, maxDelayMs: 30000, maxRetries: 8 },
+    instructions: true,              // 把服务端 instructions 合并进系统提示（默认开）
+    resourceTools: true,             // 注入 mcp_list_resources / mcp_read_resource / mcp_get_prompt（默认开）
+    config: { env, inputs, resolveInput, workspaceFolder, onMissingVariable },
+  },
+})
+```
+
+审批：`approval.policy` 为 `'destructive'`（默认）时，只读工具（`readOnlyHint: true`）直接放行，
+其余按规范默认值视为可能有破坏性、先问 `approve()`；`'always'` / `'never'` 顾名思义。
+配置条目里的 `trust: true` / `autoApprove: [...]` 豁免。拒绝后模型收到"用户拒绝"的工具结果。
+
+需要单独管理连接时用 `MCPManager`（`agent.mcp` 就是它）：
+
+```js
+import { MCPManager } from 'lll-web-agent'
+
+const mcp = new MCPManager({ servers: readmeMarkdown, oauth: { loopback: true } })
+await mcp.connectAll()           // 单个失败不影响其他
+mcp.getTools()                   // 汇总后的 Tool_Def[]
+mcp.createResourceTools()        // 给模型读资源 / 取提示词模板的三个工具
+mcp.instructionsNote()           // 服务端 instructions 汇总
+await mcp.finishAuth('linear', callbackUrl)
+await mcp.close()
+```
+
+### 认证（OAuth 2.1）
+
+远程服务端按 [MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
+自动走 OAuth：收到 401 后读 `WWW-Authenticate`，发现资源元数据（RFC 9728）与授权服务器元数据
+（RFC 8414 / OIDC），注册客户端（预注册 → Client ID Metadata Document → 动态注册 RFC 7591），
+授权码 + PKCE S256 + `resource`（RFC 8707），之后自动刷新；403 `insufficient_scope` 触发追加授权。
+机器对机器用 `client_credentials`。
+
+```js
+// Node CLI：本机起回调监听，用户在浏览器点"允许"后自动连上
+const agent = new Agent({
+  ...,
+  mcpServers: { mcpServers: { linear: { url: 'https://mcp.linear.app/mcp' } } },
+  mcp: {
+    oauth: {
+      loopback: true,                                   // 或 redirectUrl: 'https://my.app/oauth/callback'
+      onAuthorizationUrl: (url, { serverName }) => open(url),
+      storage: createFileAuthStorage(`${os.homedir()}/.my-app/mcp-tokens.json`),  // 可选：重启免授权
+    },
+  },
+})
+
+// Web 应用：授权页回调到你自己的页面，再交回来
+agent.mcp.status()                     // → { name: 'linear', status: 'auth_required', authorizationUrl }
+await agent.mcp.finishAuth('linear', location.href)    // 回调页里调用；会校验 state
+
+// 机器对机器
+mcpServers: { mcpServers: { svc: { url, oauth: { grantType: 'client_credentials', clientId, clientSecret, scope } } } }
+```
+
+单个客户端也能直接用：`createMCPClient({ transport: 'http', url, authProvider: createOAuthProvider({...}) })`；
+需要用户授权时抛 `MCPAuthRequiredError`（带 `authorizationUrl`），用户完成后
+`finishMcpAuth({ url, authProvider, callbackUrl })` 再重连。只想自己管 token 时，`headers` 可以是函数，
+每次请求现取：
+
+```js
+headers: async () => ({ Authorization: `Bearer ${await getToken()}` })
+```
+
+### 持久化与凭据存储
+
+凭据（动态注册结果、token、PKCE 临时值、发现缓存）落在一个三方法契约里：
+
+```js
+const storage = {
+  get(key), set(key, value), delete(key),   // 同步/异步皆可；set(key, undefined) 删除
+  keys(prefix),                             // 可选：支持按前缀清理孤儿凭据
+}
+new Agent({ mcpServers, mcp: { oauth: { storage } } })
+```
+
+自带适配器：`createMemoryAuthStorage` / `createLocalStorageAuthStorage` /
+`createIndexedDBAuthStorage` / `createIpcAuthStorage`（Electron 渲染进程 → 主进程）/
+`createFileAuthStorage`（Node，0600）/ `createSafeStorageAuthStorage`（Electron 主进程，
+`safeStorage` 加密落盘）。自定义实现跑 `runMCPAuthStorageConformance(createStorage)` 自证。
+
+- `removeServer(name)` 默认清掉该服务端的凭据（`{ purgeCredentials: false }` 保留）；
+  `purgeCredentials(name)` 不要求服务端仍在配置里；`pruneCredentials()` 需要存储实现 `keys()`。
+- 配置归宿主：`exportServers({ redact })` 写进你的设置文件，启动时 `importServers(config)`
+  读回。`redact: true` 打码 env / headers 里名字像凭据的键。
+
+### 协议能力一览
+
+| 能力 | 客户端 API | 说明 |
+|---|---|---|
+| tools | `listTools()` / `callTool()` / 工具的 `execute` | 分页、`list_changed` 自动刷新、`outputSchema` 校验 `structuredContent`、嵌入资源原文给模型 |
+| progress | `callTool(name, args, { onProgress })` | 收到进度时重置超时（`maxTotalTimeoutMs` 封顶） |
+| cancellation | `AbortSignal` | 双向：我们取消发通知；服务端取消就中止对应处理器 |
+| resources | `listResources` / `listResourceTemplates` / `readResource` / `subscribeResource` | `onResourceUpdated` / `onResourcesChanged` |
+| prompts | `listPrompts` / `getPrompt` | `onPromptsChanged` |
+| completion | `complete(ref, argument, context)` | |
+| logging | `setLoggingLevel(level)` | `onLog` |
+| ping | `ping()` / `pingIntervalMs` | 心跳连续失败视为断线 |
+| roots | 选项 `roots`、`setRoots()` | `roots/list` + 变更通知 |
+| sampling | 选项 `sampling`（`createLlmSamplingHandler`） | 含 2025-11-25 sampling 带工具 |
+| elicitation | 选项 `elicitation` + `elicitationModes` | 表单模式（按 `requestedSchema` 校验）+ URL 模式 + `-32042` |
+| tasks（实验） | 自动；`getTask` / `listTasks` / `cancelTask` | `execution.taskSupport` 为 `required`，或 `optional` 且 `preferTasks` |
+| 会话恢复 | 自动 | Streamable HTTP 会话 404 → 重新握手并重发 |
+| 断点续传 | 自动 | SSE 带 `Last-Event-ID` 续传；独立 GET 流接收请求外的通知 |
+| 断线重连 | `MCPManager` | 指数退避 |
+
+### 单个服务端：`createMCPClient`
 
 ```js
 import { Agent, createMCPClient, registerBaseTool } from 'lll-web-agent'
@@ -755,10 +1329,13 @@ await mcp.close()
 | `'stdio'` | 本地子进程（最常用） | MCP 2025-11-25 一等 |
 | `'http'`（别名 `'streamable-http'`） | 远程 Streamable HTTP | MCP 2025-11-25 推荐 |
 | `'sse'` | legacy SSE（GET 长连 + POST /messages） | 存量兼容 |
+| `'auto'` | 只知道 URL：先 Streamable HTTP，`initialize` 收到 400/404/405 退回 SSE | 规范"向后兼容"一节 |
 
-Streamable HTTP 会在 `initialize` 响应里记录 `MCP-Session-Id`（若 server 下发），
-后续请求自动带上 `MCP-Session-Id` 与协商后的 `MCP-Protocol-Version`；`close()` 会尽力
-发送带 session header 的 `DELETE` 结束会话。
+Streamable HTTP 记录 `MCP-Session-Id`，之后的请求带上它与协商出的 `MCP-Protocol-Version`；
+握手完成后开一条独立 GET 流接收请求之外的服务端通知；响应流在拿到结果前断开时带
+`Last-Event-ID` 续传；会话 404 时自动重新握手并重发；`close()` 尽力发 `DELETE` 结束会话。
+legacy SSE 会等服务端通告 `endpoint` 再发请求。stdio 的 `env` 叠加在继承环境上
+（`inheritEnv: false` 时只保留 PATH / HOME 等安全默认集），`close()` 依次关 stdin → SIGTERM → SIGKILL。
 
 未内置的传输（如 websocket）通过 `registerTransport(name, factory)` 自定义注入：
 
@@ -841,16 +1418,21 @@ beforeEach(() => resetBaseTools())
 
 ### 工具执行 & 错误类型
 
-MCP 工具的 `execute` 透明地走 JSON-RPC `tools/call`；返回值始终是字符串
-（与 `defineTool` 的契约一致，方便 LLM 直接消费）。错误分 4 个可 `instanceof`
-判断的类型：
+MCP 工具的 `execute` 透明地走 JSON-RPC `tools/call`；返回值是字符串（与 `defineTool` 的契约一致），
+结果含图片时是 `contentResult`（见[多模态](#多模态图片输入)）。嵌入资源（`resource`）的正文原样跟在
+`[mcp:resource uri=… mimeType=…]` 头后面给模型；声明了 `outputSchema` 的工具，`structuredContent`
+不合规时返回错误文本。需要原始 `CallToolResult` 时用 `client.callTool(rawName, args)`。
+错误类型都可 `instanceof` 判断：
 
 ```js
 import {
   UnsupportedTransportError,  // 未知 transport 名
-  MCPProtocolError,           // 握手 / 协议版本 / 畸形帧
-  MCPRequestError,            // tools/call 返回 JSON-RPC error 或超时（code: -32000）
+  MCPProtocolError,           // 握手 / 协议版本不受支持 / 服务端未声明该能力（kind: 'capability_not_supported'）
+  MCPRequestError,            // 服务端返回 JSON-RPC error 或超时（code: -32000）
   MCPClosedError,             // 连接已关闭 / 进程退出
+  MCPAuthRequiredError,       // 需要用户授权（带 authorizationUrl）
+  MCPConfigError,             // 配置不合法 / 缺变量（只列名字）
+  OAuthError,                 // OAuth 端点返回的错误（error / errorDescription）
 } from 'lll-web-agent'
 ```
 
@@ -876,6 +1458,21 @@ const mcp = await createMCPClient({
   signal: myAbortController.signal, // 握手阶段响应 abort
   onToolsChanged: (tools) => { },   // tools/list_changed 通知触发刷新后回调
   onClose: (reason) => { },         // 连接断开回调
+
+  // HTTP 类传输
+  // url, headers（对象或 () => 对象）, authProvider, fetch（自定义 fetch）,
+  // standaloneStream: true, reconnect: { initialDelayMs, maxDelayMs, maxRetries }
+  // stdio 传输
+  // inheritEnv: true, closeGraceMs: 2000, killGraceMs: 2000
+
+  // 客户端能力（声明了才会响应服务端的对应请求）
+  roots, sampling, samplingTools, elicitation, elicitationModes,
+  // 通知回调
+  onLog, logLevel, onProgress, onResourceUpdated, onResourcesChanged, onPromptsChanged,
+  onElicitationComplete, onTaskStatus, onNotification,
+  // 其他
+  resetTimeoutOnProgress: true, maxTotalTimeoutMs: 600000, validateStructuredContent: true,
+  pingIntervalMs: 0, preferTasks: false, taskTtlMs, taskPollIntervalMs, taskTimeoutMs,
 })
 ```
 
@@ -908,6 +1505,9 @@ const agent = new Agent({
 ```
 
 `load_mcp_server` 的入参是 `{ serverKey, transport, command?, args?, url?, headers?, name? }`。
+模型自主挂载等于模型决定在宿主机上跑什么命令，建议配上把关：
+`dynamicMCPOpts.allowedCommands: ['npx', 'uvx']`（stdio 命令白名单）和/或
+`dynamicMCPOpts.approve: async (spec) => boolean`（人工确认，`false` 即拒绝）。
 重复加载同一 `serverKey` 会先关掉旧连接、摘掉它贡献的工具，再挂新的。经这条路加入的工具
 自动 `registerBaseTool()`，因此开启意图识别时不会被 `ToolFilter` 裁掉。连接失败 / 列不出
 工具 / 超时都以一句可纠正的话软失败，不炸掉这一轮。
@@ -1818,6 +2418,8 @@ floor）与 `interviewer`（只有 floor，含 `ask_user`）。面板会实时�
 | `websearch-mcp.js` | SearXNG MCP 实时搜索 + 网页抓取 | `node examples/websearch-mcp.js`（需本地 SearXNG） |
 | `skills.js` | Skill 三级渐进披露 + `refreshSkills()` | `OPENAI_API_KEY=sk-xxx node examples/skills.js` |
 | `subagents.js` | **综合验收用例**：7 幕跑完工具 / Skill / MCP + subagent 四大能力，末尾断言 | `OPENAI_API_KEY=sk-xxx node examples/subagents.js` |
+| `reasoning.js` | 思考内容回传 + `reasoningEffort`，与工具链 / 流式 / 子 Agent / plan_and_execute / 压缩同场，末尾断言 | `DEEPSEEK_API_KEY=sk-xxx node examples/reasoning.js` |
+| `mcp-config.js` | **综合验收用例**：贴一段 README 配置接入（stdio + OAuth 远程），跑 MCP 全部协议能力（resources / prompts / 进度 / 日志 / tasks / sampling / elicitation / 追加授权 / 会话恢复），与意图识别、子 Agent 同场，末尾断言 | `OPENAI_API_KEY=sk-xxx node examples/mcp-config.js` |
 
 > `examples/subagent-render.js` 是 `subagents.js` 用的终端渲染模块，不是独立入口。
 

@@ -81,9 +81,9 @@ describe('Plan-and-Execute ProtocolTarget propagation', () => {
         url: OPENAI_URL,
         apiKey: 'sk-test',
         model: 'gpt-plan',
-        protocol: 'openai-responses',
+        protocol: 'openai-responses-preview',
       }),
-      /Expected one of: openai-chat-completions, anthropic-messages/,
+      /Expected one of: openai-chat-completions, anthropic-messages, openai-responses/,
     )
   })
 })

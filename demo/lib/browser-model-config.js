@@ -3,6 +3,7 @@
 
   var OPENAI_PROTOCOL = 'openai-chat-completions'
   var ANTHROPIC_PROTOCOL = 'anthropic-messages'
+  var OPENAI_RESPONSES_PROTOCOL = 'openai-responses'
   var DEFAULT_ANTHROPIC_VERSION = '2026-10-21'
   var DEFAULT_ANTHROPIC_MAX_TOKENS = 4096
   var CORS_GUIDANCE = '浏览器直连可能被 Anthropic 的组织、workspace 或 CORS 策略拒绝；当前凭据未必无效。请改用顶部的「服务端 Agent」，让后端持有 API Key 后再试。'
@@ -92,6 +93,23 @@
       if (beta.length) result.anthropicBeta = beta
       if (thinking) result.anthropicThinking = thinking
     }
+    if (protocol === OPENAI_RESPONSES_PROTOCOL) {
+      var storeRaw = stringValue(form.openaiResponsesStore).toLowerCase()
+      if (storeRaw === 'true' || storeRaw === 'false') {
+        result.openaiResponsesStore = storeRaw === 'true'
+      } else if (storeRaw && storeRaw !== 'omit' && storeRaw !== 'default') {
+        throw new TypeError('不支持的 Responses store 选项')
+      }
+      var include = normalizeBeta(form.openaiResponsesInclude)
+      if (include.length) result.openaiResponsesInclude = include
+      var summary = stringValue(form.openaiResponsesReasoningSummary)
+      if (summary && summary !== 'omit' && summary !== 'off') {
+        if (['auto', 'concise', 'detailed'].indexOf(summary) === -1) {
+          throw new TypeError('不支持的 Responses reasoning summary 选项')
+        }
+        result.openaiResponsesReasoningSummary = summary
+      }
+    }
     return result
   }
 
@@ -179,6 +197,7 @@
   root.LllDemoBrowserModelConfig = Object.freeze({
     OPENAI_PROTOCOL: OPENAI_PROTOCOL,
     ANTHROPIC_PROTOCOL: ANTHROPIC_PROTOCOL,
+    OPENAI_RESPONSES_PROTOCOL: OPENAI_RESPONSES_PROTOCOL,
     DEFAULT_ANTHROPIC_VERSION: DEFAULT_ANTHROPIC_VERSION,
     DEFAULT_ANTHROPIC_MAX_TOKENS: DEFAULT_ANTHROPIC_MAX_TOKENS,
     CORS_GUIDANCE: CORS_GUIDANCE,

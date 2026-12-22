@@ -134,6 +134,66 @@ describe('server demo model configuration', () => {
     })
   })
 
+  test('parses OpenAI Responses endpoint, options, and protocol defaults', () => {
+    const env = {
+      PROVIDER: 'openai-responses',
+      PROTOCOL: 'openai-responses',
+      OPENAI_RESPONSES_API_KEY: 'responses-demo-secret',
+      OPENAI_RESPONSES_MODEL: 'gpt-responses-demo',
+      OPENAI_RESPONSES_URL: 'https://responses.example.test/v1/responses',
+      OPENAI_RESPONSES_STORE: 'false',
+      OPENAI_RESPONSES_INCLUDE: 'reasoning.encrypted_content, message.output_text.logprobs, reasoning.encrypted_content',
+      OPENAI_RESPONSES_REASONING_SUMMARY: 'detailed',
+      OPENAI_RESPONSES_EFFORT: 'high',
+      OPENAI_RESPONSES_MAX_TOKENS: '2048',
+      OPENAI_RESPONSES_VISION: '1',
+    }
+    const config = resolveDemoModelConfig(env)
+    assert.deepEqual(config, {
+      provider: 'openai-responses',
+      protocol: 'openai-responses',
+      model: 'gpt-responses-demo',
+      url: 'https://responses.example.test/v1/responses',
+      anthropicVersion: '2026-10-21',
+      anthropicBeta: undefined,
+      anthropicThinking: undefined,
+      openaiResponsesStore: false,
+      openaiResponsesInclude: ['reasoning.encrypted_content', 'message.output_text.logprobs'],
+      openaiResponsesReasoningSummary: 'detailed',
+      reasoningEffort: 'high',
+      maxOutputTokens: 2048,
+      vision: true,
+    })
+    assert.equal(resolveDemoApiKey(env, 'openai-responses'), 'responses-demo-secret')
+    assert.doesNotMatch(JSON.stringify(config), /responses-demo-secret/)
+
+    const defaultUrl = resolveDemoModelConfig({
+      PROVIDER: 'openai',
+      PROTOCOL: 'openai-responses',
+    })
+    assert.equal(defaultUrl.url, 'https://api.openai.com/v1/responses')
+
+    const patched = patchDemoModelConfig(config, {
+      openaiResponsesStore: true,
+      openaiResponsesInclude: 'reasoning.encrypted_content',
+      openaiResponsesReasoningSummary: 'off',
+    })
+    assert.equal(patched.openaiResponsesStore, true)
+    assert.deepEqual(patched.openaiResponsesInclude, ['reasoning.encrypted_content'])
+    assert.equal(Object.hasOwn(patched, 'openaiResponsesReasoningSummary'), false)
+    assert.throws(
+      () => patchDemoModelConfig(config, { openaiResponsesReasoningSummary: 'verbose' }),
+      /must be auto, concise, detailed, or off/,
+    )
+
+    const status = buildDemoModelStatus(patched, null)
+    assert.deepEqual(status.responses, {
+      store: true,
+      include: ['reasoning.encrypted_content'],
+      reasoningSummary: null,
+    })
+  })
+
   test('runtime patches reject credential fields and preserve independent protocol selection', () => {
     const initial = resolveDemoModelConfig({ PROVIDER: 'openai' })
     const next = patchDemoModelConfig(initial, {
@@ -237,6 +297,7 @@ test('server status endpoints expose protocol configuration without credentials'
     PROVIDER: 'anthropic',
     PROTOCOL: 'anthropic-messages',
     ANTHROPIC_API_KEY: credential,
+    OPENAI_API_KEY: credential,
     ANTHROPIC_MODEL: 'claude-endpoint-test',
     ANTHROPIC_URL: `https://user:${credential}@api.anthropic.test/v1/messages?token=${credential}`,
     ANTHROPIC_BETA: 'beta-one,beta-two',
@@ -305,12 +366,42 @@ test('server status endpoints expose protocol configuration without credentials'
   assert.equal(patched.config.protocol, 'openai-chat-completions')
   assert.equal(patched.config.model, 'independent-protocol-test')
 
+  const responsesPatch = await fetch(`${server.baseUrl}/model-config`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      config: {
+        provider: 'openai',
+        protocol: 'openai-responses',
+        model: 'responses-patch-test',
+        url: null,
+        openaiResponsesStore: false,
+        openaiResponsesInclude: 'reasoning.encrypted_content',
+        openaiResponsesReasoningSummary: 'auto',
+        anthropicThinking: null,
+        reasoningEffort: null,
+        vision: false,
+      },
+    }),
+  })
+  assert.equal(responsesPatch.status, 200)
+  const responsesPatched = await responsesPatch.json()
+  assert.equal(responsesPatched.config.provider, 'openai')
+  assert.equal(responsesPatched.config.protocol, 'openai-responses')
+  assert.equal(responsesPatched.config.model, 'responses-patch-test')
+  assert.equal(responsesPatched.config.url, 'https://api.openai.com/v1/responses')
+  assert.deepEqual(responsesPatched.config.responses, {
+    store: false,
+    include: ['reasoning.encrypted_content'],
+    reasoningSummary: 'auto',
+  })
+
   const resetResponse = await fetch(`${server.baseUrl}/reset`, { method: 'POST' })
   assert.equal(resetResponse.status, 200)
   assert.deepEqual(await resetResponse.json(), { ok: true })
   const afterReset = await (await fetch(`${server.baseUrl}/strategy`)).json()
-  assert.equal(afterReset.protocol, 'openai-chat-completions')
-  assert.equal(afterReset.model, 'independent-protocol-test')
+  assert.equal(afterReset.protocol, 'openai-responses')
+  assert.equal(afterReset.model, 'responses-patch-test')
 
   const rejected = await fetch(`${server.baseUrl}/model-config`, {
     method: 'POST',

@@ -2,16 +2,26 @@ import { openAIChatCompletionsAdapter } from './openai-chat-completions.js'
 import { validateProviderReplay } from '../model-io/provider-state.js'
 import { DEFAULT_ANTHROPIC_VERSION } from './anthropic/config.js'
 import { createAnthropicMessagesAdapter } from './anthropic/index.js'
+import { createOpenAIResponsesAdapter } from './openai-responses/index.js'
 
 export const OPENAI_CHAT_COMPLETIONS_PROTOCOL = 'openai-chat-completions'
 export const ANTHROPIC_MESSAGES_PROTOCOL = 'anthropic-messages'
+export const OPENAI_RESPONSES_PROTOCOL = 'openai-responses'
 export { DEFAULT_ANTHROPIC_VERSION }
 
-const anthropicMessagesAdapter = createAnthropicMessagesAdapter({
-  validateProviderReplay: validation => validateProviderReplay({
+function dispatchValidateProviderReplay(validation) {
+  return validateProviderReplay({
     ...validation,
     resolveAdapter: resolveProtocolAdapter,
-  }),
+  })
+}
+
+const anthropicMessagesAdapter = createAnthropicMessagesAdapter({
+  validateProviderReplay: dispatchValidateProviderReplay,
+})
+
+const openAIResponsesAdapter = createOpenAIResponsesAdapter({
+  validateProviderReplay: dispatchValidateProviderReplay,
 })
 
 // The registry is intentionally module-private. Protocol implementations are built in,
@@ -19,6 +29,7 @@ const anthropicMessagesAdapter = createAnthropicMessagesAdapter({
 const BUILTIN_PROTOCOL_REGISTRY = new Map([
   [OPENAI_CHAT_COMPLETIONS_PROTOCOL, openAIChatCompletionsAdapter],
   [ANTHROPIC_MESSAGES_PROTOCOL, anthropicMessagesAdapter],
+  [OPENAI_RESPONSES_PROTOCOL, openAIResponsesAdapter],
 ])
 
 export const LLM_PROTOCOLS = Object.freeze([...BUILTIN_PROTOCOL_REGISTRY.keys()])

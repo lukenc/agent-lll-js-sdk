@@ -142,6 +142,7 @@ test('[SMOKE] src/index.js — multimodal symbols exported', () => {
 const PUBLIC_PROTOCOL_SYMBOLS = [
   'OPENAI_CHAT_COMPLETIONS_PROTOCOL',
   'ANTHROPIC_MESSAGES_PROTOCOL',
+  'OPENAI_RESPONSES_PROTOCOL',
   'DEFAULT_ANTHROPIC_VERSION',
   'LLM_PROTOCOLS',
   'LlmProtocolAdaptationError',
@@ -199,10 +200,12 @@ test('[SMOKE] src/index.js — stable protocol API is re-exported with binding i
 
   assert.equal(pkg.OPENAI_CHAT_COMPLETIONS_PROTOCOL, 'openai-chat-completions')
   assert.equal(pkg.ANTHROPIC_MESSAGES_PROTOCOL, 'anthropic-messages')
+  assert.equal(pkg.OPENAI_RESPONSES_PROTOCOL, 'openai-responses')
   assert.equal(pkg.DEFAULT_ANTHROPIC_VERSION, '2026-10-21')
   assert.deepEqual(pkg.LLM_PROTOCOLS, [
     pkg.OPENAI_CHAT_COMPLETIONS_PROTOCOL,
     pkg.ANTHROPIC_MESSAGES_PROTOCOL,
+    pkg.OPENAI_RESPONSES_PROTOCOL,
   ])
   assert.ok(Object.isFrozen(pkg.LLM_PROTOCOLS), 'LLM_PROTOCOLS must be frozen')
   assert.ok(new pkg.LlmProtocolAdaptationError('safe') instanceof Error)
@@ -230,13 +233,13 @@ test('[SMOKE] registerProvider remains URL-only and cannot mutate protocol selec
 
   pkg.registerProvider(name, {
     url,
-    protocol: 'openai-responses',
+    protocol: 'openai-responses-preview',
     adapter: { unsafe: true },
   })
 
   assert.equal(pkg.resolveProviderUrl(name), url)
   assert.deepEqual(pkg.LLM_PROTOCOLS, protocolsBefore)
-  assert.equal(pkg.LLM_PROTOCOLS.includes('openai-responses'), false)
+  assert.equal(pkg.LLM_PROTOCOLS.includes('openai-responses-preview'), false)
 })
 
 test('[SMOKE] package manifest has no runtime dependencies', async () => {

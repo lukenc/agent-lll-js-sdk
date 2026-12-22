@@ -142,10 +142,10 @@ describe('legacy low-level protocol selection', () => {
       syncChat({
         url: ENDPOINT.url,
         apiKey: ENDPOINT.apiKey,
-        protocol: 'openai-responses',
+        protocol: 'openai-responses-preview',
         body: { model: 'unused', messages: [] },
       }),
-      /Expected one of: openai-chat-completions, anthropic-messages/,
+      /Expected one of: openai-chat-completions, anthropic-messages, openai-responses/,
     )
     assert.equal(dispatched, false)
   })
@@ -255,13 +255,14 @@ describe('invokeModel internal protocol-neutral sync boundary', () => {
     await assert.rejects(
       invokeModel({
         endpoint: ENDPOINT,
-        target: { protocol: 'openai-responses', protocolOptions: {} },
+        target: { protocol: 'openai-responses-preview', protocolOptions: {} },
         request: toolRequest(),
       }),
       error => {
-        assert.match(error.message, /openai-responses/)
+        assert.match(error.message, /openai-responses-preview/)
         assert.match(error.message, /openai-chat-completions/)
         assert.match(error.message, /anthropic-messages/)
+        assert.match(error.message, /openai-responses/)
         return true
       },
     )

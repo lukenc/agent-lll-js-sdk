@@ -6,10 +6,19 @@ const ANTHROPIC_CONVENIENCE_OPTION_KEYS = Object.freeze([
   'anthropicBeta',
   'anthropicThinking',
 ])
+const OPENAI_RESPONSES_CONVENIENCE_OPTION_KEYS = Object.freeze([
+  'openaiResponsesStore',
+  'openaiResponsesInclude',
+  'openaiResponsesReasoningSummary',
+])
+const ALL_CONVENIENCE_OPTION_KEYS = Object.freeze([
+  ...ANTHROPIC_CONVENIENCE_OPTION_KEYS,
+  ...OPENAI_RESPONSES_CONVENIENCE_OPTION_KEYS,
+])
 const TARGET_OPTION_KEYS = new Set([
   'protocol',
   'protocolOptions',
-  ...ANTHROPIC_CONVENIENCE_OPTION_KEYS,
+  ...ALL_CONVENIENCE_OPTION_KEYS,
 ])
 const FORBIDDEN_TARGET_FIELDS = new Set(['url', 'apiKey', 'api_key', 'model'])
 const DERIVATION_PURPOSES = Object.freeze({
@@ -144,7 +153,7 @@ function normalizeTargetOptions(options, label) {
   assertAllowedKeys(options, TARGET_OPTION_KEYS, label)
   const protocolOptions = options.protocolOptions === undefined ? {} : options.protocolOptions
   const convenienceOptions = {}
-  for (const key of ANTHROPIC_CONVENIENCE_OPTION_KEYS) {
+  for (const key of ALL_CONVENIENCE_OPTION_KEYS) {
     if (!Object.hasOwn(options, key)) continue
     Object.defineProperty(convenienceOptions, key, {
       value: clonePlainData(options[key], `${label}.${key}`),
@@ -191,7 +200,7 @@ function deriveProtocolTarget(
   assertAdapter(adapter, protocol, 'deriveProtocolOptions')
 
   const hasOverrides = Object.hasOwn(overrides, 'protocolOptions')
-    || ANTHROPIC_CONVENIENCE_OPTION_KEYS.some(key => Object.hasOwn(overrides, key))
+    || ALL_CONVENIENCE_OPTION_KEYS.some(key => Object.hasOwn(overrides, key))
   const sameProtocol = protocol === parent.protocol
   const normalizedOptions = adapter.deriveProtocolOptions({
     parentOptions: sameProtocol && inheritParentOptions

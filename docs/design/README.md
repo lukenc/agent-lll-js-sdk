@@ -17,6 +17,9 @@
 | [spill.md](spill.md) | 工具输出限界：`TextRetainer`/`ItemRetainer`、三种 `SpillStore`、spill policy、`spill_read`/`spill_search` |
 | [multimodal.md](multimodal.md) | 图片输入：content parts 形状、入口校验、出站投影（量子卸载 + tool 图拆分）、图片计价、文本投影 |
 | [context-control.md](context-control.md) | 上下文控制：窗口注册表、压缩阈值（百分比 / 绝对值）、关闭压缩后的裁剪、输出预留 |
+| [reasoning.md](reasoning.md) | 思考型模型：`reasoning_content` 的保存 / 出站补齐 / 计价，`reasoning_effort` 的发送范围与子 Agent 继承 |
+| [anthropic-messages-protocol.md](anthropic-messages-protocol.md) | 协议中立模型 I/O、Anthropic Messages codec、ProviderState / thinking replay、prefix integrity、retention 与全调用链接线 |
+| [openai-responses-protocol.md](openai-responses-protocol.md) | OpenAI Responses codec：协议选项、instructions/input/tools 编码、output items、无状态全历史回放、具名 SSE、错误清洗与接线 |
 
 相关但独立的文档：
 

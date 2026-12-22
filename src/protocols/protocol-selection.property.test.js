@@ -6,16 +6,18 @@ import {
   ANTHROPIC_MESSAGES_PROTOCOL,
   LLM_PROTOCOLS,
   OPENAI_CHAT_COMPLETIONS_PROTOCOL,
+  OPENAI_RESPONSES_PROTOCOL,
   normalizeProtocol,
 } from './index.js'
 import { registerProvider, resolveProviderUrl } from '../providers.js'
 
 const PROPERTY_SEED = 35100101
 const PROPERTY_RUNS = 200
-const OPENAI_RESPONSES_PROTOCOL = 'openai-responses'
+const UNDECLARED_PROTOCOL = 'openai-responses-preview'
 const DECLARED_PROTOCOLS = Object.freeze([
   OPENAI_CHAT_COMPLETIONS_PROTOCOL,
   ANTHROPIC_MESSAGES_PROTOCOL,
+  OPENAI_RESPONSES_PROTOCOL,
 ])
 
 const urlArbitrary = fc.record({
@@ -55,6 +57,7 @@ const environmentArbitrary = fc.record({
     null,
     OPENAI_CHAT_COMPLETIONS_PROTOCOL,
     ANTHROPIC_MESSAGES_PROTOCOL,
+    OPENAI_RESPONSES_PROTOCOL,
   ),
 })
 
@@ -91,15 +94,16 @@ test(`Property 1: protocol selection is explicit, closed, and independent (seed=
       let dispatchCount = 0
       assert.throws(
         () => {
-          const protocol = normalizeProtocol(OPENAI_RESPONSES_PROTOCOL)
+          const protocol = normalizeProtocol(UNDECLARED_PROTOCOL)
           dispatchCount += 1
           return { protocol, environment }
         },
         error => {
           assert.equal(error instanceof TypeError, true)
-          assert.match(error.message, /openai-responses/)
+          assert.match(error.message, /openai-responses-preview/)
           assert.match(error.message, /openai-chat-completions/)
           assert.match(error.message, /anthropic-messages/)
+          assert.match(error.message, /openai-responses/)
           return true
         },
       )

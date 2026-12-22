@@ -122,7 +122,7 @@ const DEFAULTS = {
  * @param {string} opts.url - LLM API URL
  * @param {string} opts.apiKey - API Key
  * @param {string} opts.model - 模型名称
- * @param {'openai-chat-completions'|'anthropic-messages'} [opts.protocol='openai-chat-completions'] - 独立使用策略时的线协议
+ * @param {'openai-chat-completions'|'anthropic-messages'|'openai-responses'} [opts.protocol='openai-chat-completions'] - 独立使用策略时的线协议
  * @param {object} [opts.protocolOptions] - 由所选协议 adapter 独占解释的配置
  * @param {{protocol:string,protocolOptions:object}} [opts.target] - Agent 内部传入的主 ProtocolTarget；优先于 protocol/protocolOptions
  * @param {number} [opts.temperature=0]

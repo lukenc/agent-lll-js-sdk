@@ -435,6 +435,7 @@ sl-drawer::part(body) { padding-top: 4px; }
     <div class="model-grid">
       <sl-select id="modelProvider" label="Provider" value="openai" hoist>
         <sl-option value="openai">OpenAI</sl-option>
+        <sl-option value="openai-responses">OpenAI Responses 端点</sl-option>
         <sl-option value="anthropic">Anthropic</sl-option>
         <sl-option value="deepseek">DeepSeek</sl-option>
         <sl-option value="qwen">通义千问</sl-option>
@@ -446,11 +447,30 @@ sl-drawer::part(body) { padding-top: 4px; }
       <sl-select id="modelProtocol" label="Protocol" value="openai-chat-completions" hoist>
         <sl-option value="openai-chat-completions">OpenAI Chat Completions</sl-option>
         <sl-option value="anthropic-messages">Anthropic Messages</sl-option>
+        <sl-option value="openai-responses">OpenAI Responses</sl-option>
       </sl-select>
       <sl-input class="wide" id="modelName" label="模型" value="gpt-4" autocomplete="off"></sl-input>
     </div>
     <div class="protocol-note" id="protocolNote">
-      Provider 只选择默认端点，Protocol 决定请求格式，二者不会自动联动。Claude 原生接口应同时选择 Anthropic 与 Anthropic Messages。
+      Provider 只选择默认端点，Protocol 决定请求格式，二者不会自动联动。Claude 原生接口应同时选择 Anthropic 与 Anthropic Messages；OpenAI /v1/responses 接口选择 OpenAI Responses。
+    </div>
+    <div class="anthropic-fields" id="responsesFields" hidden>
+      <h4>OpenAI Responses</h4>
+      <div class="model-grid">
+        <sl-select id="openaiResponsesStore" label="store" value="omit" hoist>
+          <sl-option value="omit">省略（供应商默认）</sl-option>
+          <sl-option value="false">false</sl-option>
+          <sl-option value="true">true</sl-option>
+        </sl-select>
+        <sl-input id="openaiResponsesInclude" label="include（逗号分隔）" placeholder="reasoning.encrypted_content" autocomplete="off"></sl-input>
+        <sl-select id="openaiResponsesReasoningSummary" label="Reasoning summary" value="omit" hoist>
+          <sl-option value="omit">省略</sl-option>
+          <sl-option value="auto">auto</sl-option>
+          <sl-option value="concise">concise</sl-option>
+          <sl-option value="detailed">detailed</sl-option>
+        </sl-select>
+      </div>
+      <div class="help">store/include/reasoningSummary 映射到 OpenAI Responses 请求字段；Provider 与 Protocol 仍相互独立。使用第三方代理时请把 API URL 指向其 /v1/responses 路径。</div>
     </div>
     <div class="anthropic-fields" id="anthropicFields" hidden>
       <h4>Anthropic Messages</h4>
@@ -532,6 +552,7 @@ const DEFAULT_MODEL_STATUS = Object.freeze({
   reasoningEffort: null,
   maxOutputTokens: null,
   anthropic: { version: '2026-10-21', beta: [], thinking: null },
+  responses: { store: null, include: [], reasoningSummary: null },
   observability: null,
 })
 const serverInfo = {
@@ -567,6 +588,11 @@ function populateModelForm() {
   document.getElementById('anthropicBeta').value = (status.anthropic?.beta || []).join(', ')
   document.getElementById('anthropicThinking').value = status.anthropic?.thinking?.type || 'off'
   document.getElementById('anthropicThinkingBudget').value = status.anthropic?.thinking?.budget_tokens || 1024
+  document.getElementById('openaiResponsesStore').value = status.responses?.store === true
+    ? 'true'
+    : status.responses?.store === false ? 'false' : 'omit'
+  document.getElementById('openaiResponsesInclude').value = (status.responses?.include || []).join(', ')
+  document.getElementById('openaiResponsesReasoningSummary').value = status.responses?.reasoningSummary || 'omit'
   document.getElementById('reasoningEffort').value = status.reasoningEffort ?? ''
   document.getElementById('maxOutputTokens').value = status.maxOutputTokens ?? ''
   document.getElementById('modelVision').checked = status.vision === true
@@ -577,14 +603,20 @@ function syncModelFields() {
   const provider = document.getElementById('modelProvider').value || 'openai'
   const protocol = document.getElementById('modelProtocol').value || 'openai-chat-completions'
   const isAnthropic = protocol === 'anthropic-messages'
+  const isResponses = protocol === 'openai-responses'
   document.getElementById('anthropicFields').hidden = !isAnthropic
+  document.getElementById('responsesFields').hidden = !isResponses
   document.getElementById('anthropicThinkingBudget').disabled = document.getElementById('anthropicThinking').value !== 'enabled'
   const note = document.getElementById('protocolNote')
-  note.textContent = provider === 'anthropic' && !isAnthropic
+  note.textContent = provider === 'anthropic' && protocol === 'openai-chat-completions'
     ? '当前组合只把端点切到 Anthropic，报文仍是 OpenAI Chat Completions。调用 Claude 原生接口时还需要选择 Anthropic Messages。'
     : provider !== 'anthropic' && isAnthropic
       ? '当前会用 Anthropic Messages 格式调用所选 Provider 的端点。仅当该端点明确兼容此协议时才使用这个组合。'
-      : 'Provider 只选择默认端点，Protocol 决定请求格式，二者不会自动联动。'
+      : protocol === 'openai-responses' && provider === 'openai'
+        ? '当前会以 OpenAI Responses 格式调用 OpenAI 的 /v1/responses 端点。'
+        : protocol === 'openai-responses'
+          ? '当前会用 OpenAI Responses 格式调用所选 Provider 的端点。请确认 URL 指向兼容 /v1/responses 的路径。'
+          : 'Provider 只选择默认端点，Protocol 决定请求格式，二者不会自动联动。'
 }
 
 document.getElementById('modelProvider').addEventListener('sl-change', syncModelFields)
@@ -619,6 +651,15 @@ function modelPatchFromForm() {
     anthropicVersion: document.getElementById('anthropicVersion').value.trim() || '2026-10-21',
     anthropicBeta: document.getElementById('anthropicBeta').value.trim() || null,
     anthropicThinking,
+    openaiResponsesStore: (() => {
+      const value = document.getElementById('openaiResponsesStore').value || 'omit'
+      return value === 'true' ? true : value === 'false' ? false : null
+    })(),
+    openaiResponsesInclude: document.getElementById('openaiResponsesInclude').value.trim() || null,
+    openaiResponsesReasoningSummary: (() => {
+      const value = document.getElementById('openaiResponsesReasoningSummary').value || 'omit'
+      return value === 'omit' ? null : value
+    })(),
     reasoningEffort: String(document.getElementById('reasoningEffort').value || '') || null,
     maxOutputTokens: outputValue === '' ? null : Number(outputValue),
     vision: document.getElementById('modelVision').checked,
@@ -634,6 +675,9 @@ function modelPatchChanged(patch) {
     anthropicVersion: status.anthropic?.version || '2026-10-21',
     anthropicBeta: (status.anthropic?.beta || []).join(','),
     anthropicThinking: status.anthropic?.thinking || null,
+    openaiResponsesStore: status.responses?.store ?? null,
+    openaiResponsesInclude: (status.responses?.include || []).join(','),
+    openaiResponsesReasoningSummary: status.responses?.reasoningSummary ?? null,
     reasoningEffort: status.reasoningEffort ?? null,
     maxOutputTokens: status.maxOutputTokens ?? null,
     vision: status.vision === true,
@@ -641,6 +685,7 @@ function modelPatchChanged(patch) {
   const next = {
     ...patch,
     anthropicBeta: String(patch.anthropicBeta || '').split(',').map(v => v.trim()).filter(Boolean).join(','),
+    openaiResponsesInclude: String(patch.openaiResponsesInclude || '').split(',').map(v => v.trim()).filter(Boolean).join(','),
   }
   return JSON.stringify(comparable) !== JSON.stringify(next)
 }
@@ -728,7 +773,12 @@ function renderModelObservability(call, error = null) {
 function renderSummary() {
   const tags = []
   tags.push({ text: serverInfo.provider + ' · ' + serverInfo.model, variant: 'primary' })
-  tags.push({ text: serverInfo.protocol, variant: serverInfo.protocol === 'anthropic-messages' ? 'success' : 'neutral' })
+  tags.push({
+    text: serverInfo.protocol,
+    variant: serverInfo.protocol === 'anthropic-messages'
+      ? 'success'
+      : (serverInfo.protocol === 'openai-responses' ? 'primary' : 'neutral'),
+  })
   if (serverInfo.reasoningEffort) tags.push({ text: 'effort · ' + serverInfo.reasoningEffort })
   if (serverInfo.strategy === 'plan_and_execute') tags.push({ text: 'Plan & Execute' })
   if (serverInfo.vision) tags.push({ text: '看图' })

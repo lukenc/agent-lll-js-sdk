@@ -33,6 +33,7 @@ export { streamChat, syncChat, streamChatIter, LlmApiError, LlmStreamIncompleteE
 export {
   OPENAI_CHAT_COMPLETIONS_PROTOCOL,
   ANTHROPIC_MESSAGES_PROTOCOL,
+  OPENAI_RESPONSES_PROTOCOL,
   DEFAULT_ANTHROPIC_VERSION,
   LLM_PROTOCOLS,
   LlmProtocolAdaptationError,

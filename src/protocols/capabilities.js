@@ -151,6 +151,14 @@ export const ANTHROPIC_MESSAGES_CAPABILITIES = defineAdapterCapabilities({
   },
 })
 
+export const OPENAI_RESPONSES_CAPABILITIES = defineAdapterCapabilities({
+  ...COMMON_CURRENT_CAPABILITIES,
+  providerState: {
+    opaqueReplay: 'turn-bound',
+    retentionHook: true,
+  },
+})
+
 /**
  * Extracts only capability-relevant semantics from a ModelRequest. Opaque
  * ProviderState payloads are not inspected; only their common routing fields

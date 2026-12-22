@@ -220,11 +220,12 @@ describe('Agent main and sidecar protocol target construction', () => {
     }
 
     assert.throws(
-      () => makeAgent({ protocol: 'openai-responses' }),
+      () => makeAgent({ protocol: 'openai-responses-preview' }),
       error => error instanceof TypeError
-        && error.message.includes('openai-responses')
+        && error.message.includes('openai-responses-preview')
         && error.message.includes('openai-chat-completions')
-        && error.message.includes('anthropic-messages'),
+        && error.message.includes('anthropic-messages')
+        && error.message.includes('openai-responses'),
     )
     assert.throws(
       () => makeAgent({

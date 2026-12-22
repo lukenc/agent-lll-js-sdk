@@ -656,9 +656,26 @@ function createAgent(strategy, config = currentModelConfig, apiKey = currentApiK
     url: config.url,
     apiKey,
     model: config.model,
-    anthropicVersion: config.anthropicVersion,
-    ...(config.anthropicBeta ? { anthropicBeta: config.anthropicBeta } : {}),
-    ...(config.anthropicThinking ? { anthropicThinking: config.anthropicThinking } : {}),
+    ...(config.protocol === 'anthropic-messages'
+      ? {
+          anthropicVersion: config.anthropicVersion,
+          ...(config.anthropicBeta ? { anthropicBeta: config.anthropicBeta } : {}),
+          ...(config.anthropicThinking ? { anthropicThinking: config.anthropicThinking } : {}),
+        }
+      : {}),
+    ...(config.protocol === 'openai-responses'
+      ? {
+          ...(config.openaiResponsesStore !== undefined
+            ? { openaiResponsesStore: config.openaiResponsesStore }
+            : {}),
+          ...(config.openaiResponsesInclude
+            ? { openaiResponsesInclude: config.openaiResponsesInclude }
+            : {}),
+          ...(config.openaiResponsesReasoningSummary
+            ? { openaiResponsesReasoningSummary: config.openaiResponsesReasoningSummary }
+            : {}),
+        }
+      : {}),
     // fast 别名的来源:subagent 的 `model: 'fast'` 解析到 simpleModel/simpleApiKey/simpleUrl 这三件套。
     simpleModel: process.env.SIMPLE_MODEL || undefined,
     systemPrompt: '你是一个有用的助手,可以查询时间、做数学计算、读项目笔记,并可使用当前已挂载的 MCP 工具'
@@ -1470,11 +1487,14 @@ function startServer(port, retries = 10) {
       console.log(`模型: provider=${modelStatus.provider}, protocol=${modelStatus.protocol}, model=${modelStatus.model}`)
       console.log(`端点: ${modelStatus.url ?? '(未解析)'}`)
     }
-    console.log(`视觉输入: ${modelStatus.vision ? '开启' : '关闭（模型能看图时用 VISION=1 / ANTHROPIC_VISION=1 开启）'}`)
+    console.log(`视觉输入: ${modelStatus.vision ? '开启' : '关闭（模型能看图时用 VISION=1 / ANTHROPIC_VISION=1 / OPENAI_RESPONSES_VISION=1 开启）'}`)
     console.log(`默认策略: ${currentStrategy}`)
     console.log(`思考强度: ${modelStatus.reasoningEffort ?? '(不发送，用供应商默认；页面设置里可改，或 REASONING_EFFORT=high)'}`)
     if (modelStatus.protocol === 'anthropic-messages') {
       console.log(`Anthropic: version=${modelStatus.anthropic.version}, beta=${modelStatus.anthropic.beta.join(',') || '(无)'}, thinking=${modelStatus.anthropic.thinking?.type ?? '(省略)'}, maxOutputTokens=${modelStatus.maxOutputTokens ?? 4096}`)
+    }
+    if (modelStatus.protocol === 'openai-responses') {
+      console.log(`Responses: store=${modelStatus.responses.store ?? '(默认)'}, include=${modelStatus.responses.include.join(',') || '(无)'}, reasoningSummary=${modelStatus.responses.reasoningSummary ?? '(省略)'}, maxOutputTokens=${modelStatus.maxOutputTokens ?? '(不发送)'}`)
     }
     if (mcpConnections.size > 0) {
       const names = [...mcpConnections.keys()].join(', ')

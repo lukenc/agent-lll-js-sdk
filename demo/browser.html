@@ -379,15 +379,17 @@ sl-details.plain::part(content) { padding: 10px 0 0; }
         <sl-option value="qwen">通义千问 (qwen)</sl-option>
         <sl-option value="deepseek">DeepSeek</sl-option>
         <sl-option value="openai">OpenAI</sl-option>
+        <sl-option value="openai-responses">OpenAI Responses 端点</sl-option>
         <sl-option value="anthropic">Anthropic</sl-option>
         <sl-option value="moonshot">Moonshot</sl-option>
         <sl-option value="zhipu">智谱 AI</sl-option>
         <sl-option value="xiaomi">小米 MiMo</sl-option>
       </sl-select>
       <sl-select id="protocol" label="线协议（独立于供应商）" value="openai-chat-completions"
-        help-text="默认保持 OpenAI Chat Completions；Claude 原生 /v1/messages 必须显式选 Anthropic Messages。">
+        help-text="默认保持 OpenAI Chat Completions；Claude 原生 /v1/messages 选 Anthropic Messages；/v1/responses 选 OpenAI Responses。">
         <sl-option value="openai-chat-completions">OpenAI Chat Completions（默认）</sl-option>
         <sl-option value="anthropic-messages">Anthropic Messages</sl-option>
+        <sl-option value="openai-responses">OpenAI Responses</sl-option>
       </sl-select>
       <sl-input id="model" label="模型" value="qwen3.5-plus" placeholder="模型名称"></sl-input>
       <sl-select id="reasoningEffort" label="思考强度（effort）" placeholder="不发送（供应商默认）" clearable hoist
@@ -402,6 +404,22 @@ sl-details.plain::part(content) { padding: 10px 0 0; }
       </sl-select>
       <sl-input id="maxOutputTokens" label="输出上限（token，可选）" type="number" min="1" step="1"
         placeholder="Anthropic 默认 4096；OpenAI 默认不发送" autocomplete="off"></sl-input>
+      <sl-details class="plain" id="responsesOptions" summary="OpenAI Responses 参数" hidden>
+        <div class="stack">
+          <sl-select id="openaiResponsesStore" label="store" value="omit" hoist>
+            <sl-option value="omit">不发送（供应商默认）</sl-option>
+            <sl-option value="false">false（无状态）</sl-option>
+            <sl-option value="true">true（服务端保存）</sl-option>
+          </sl-select>
+          <sl-input id="openaiResponsesInclude" label="include（逗号分隔，可选）" placeholder="reasoning.encrypted_content" autocomplete="off"></sl-input>
+          <sl-select id="openaiResponsesReasoningSummary" label="Reasoning summary" value="omit" hoist>
+            <sl-option value="omit">不发送</sl-option>
+            <sl-option value="auto">auto</sl-option>
+            <sl-option value="concise">concise</sl-option>
+            <sl-option value="detailed">detailed</sl-option>
+          </sl-select>
+        </div>
+      </sl-details>
       <sl-details class="plain" id="anthropicOptions" summary="Anthropic Messages 参数" hidden>
         <div class="stack">
           <sl-input id="anthropicVersion" label="anthropic-version" value="2026-10-21" autocomplete="off"></sl-input>
@@ -471,6 +489,7 @@ sl-details.plain::part(content) { padding: 10px 0 0; }
           help-text="供应商与协议独立；简单模型使用不同类型端点时请显式选择。">
           <sl-option value="openai-chat-completions">OpenAI Chat Completions</sl-option>
           <sl-option value="anthropic-messages">Anthropic Messages</sl-option>
+          <sl-option value="openai-responses">OpenAI Responses</sl-option>
         </sl-select>
         <sl-input id="simpleModel" label="模型" placeholder="留空则同主模型" autocomplete="off"></sl-input>
         <sl-input id="simpleApiKey" label="API Key" type="password" password-toggle placeholder="留空则同主 Key" autocomplete="off"></sl-input>
@@ -653,6 +672,7 @@ var DEFAULTS = {
   reasoningEffort: '', maxOutputTokens: '', apiUrl: '', strategy: 'react',
   anthropicVersion: BrowserModelConfig.DEFAULT_ANTHROPIC_VERSION,
   anthropicBeta: '', anthropicThinking: 'omit', anthropicThinkingBudget: '1024',
+  openaiResponsesStore: 'omit', openaiResponsesInclude: '', openaiResponsesReasoningSummary: 'omit',
   simpleProvider: '', simpleProtocol: '', simpleModel: '',
   enableIntent: true, enableAskUser: true, hostAskUser: false,
   enableSkills: true, enableSubagents: true, enableVision: false,
@@ -661,6 +681,7 @@ var DEFAULTS = {
 var TEXT_FIELDS = [
   'provider', 'protocol', 'model', 'reasoningEffort', 'maxOutputTokens', 'apiUrl', 'strategy',
   'anthropicVersion', 'anthropicBeta', 'anthropicThinking', 'anthropicThinkingBudget',
+  'openaiResponsesStore', 'openaiResponsesInclude', 'openaiResponsesReasoningSummary',
   'simpleProvider', 'simpleProtocol', 'simpleModel', 'contextWindow',
 ]
 var SWITCH_FIELDS = ['enableIntent', 'enableAskUser', 'hostAskUser', 'enableSkills', 'enableSubagents', 'enableVision', 'enableCompaction']
@@ -734,8 +755,12 @@ function renderSummary() {
   } else {
     tags.push({ text: a.provider + ' · ' + a.model, variant: 'primary' })
     tags.push({
-      text: a.protocol === BrowserModelConfig.ANTHROPIC_PROTOCOL ? 'Anthropic Messages' : 'OpenAI Chat',
-      variant: a.protocol === BrowserModelConfig.ANTHROPIC_PROTOCOL ? 'success' : 'neutral',
+      text: a.protocol === BrowserModelConfig.ANTHROPIC_PROTOCOL
+        ? 'Anthropic Messages'
+        : (a.protocol === BrowserModelConfig.OPENAI_RESPONSES_PROTOCOL ? 'OpenAI Responses' : 'OpenAI Chat'),
+      variant: a.protocol === BrowserModelConfig.ANTHROPIC_PROTOCOL
+        ? 'success'
+        : (a.protocol === BrowserModelConfig.OPENAI_RESPONSES_PROTOCOL ? 'primary' : 'neutral'),
     })
     if (a.reasoningEffort) tags.push({ text: '思考 · ' + a.reasoningEffort })
     if (a.maxOutputTokens) tags.push({ text: '输出 ≤ ' + a.maxOutputTokens })
@@ -1196,11 +1221,11 @@ var hostAskUser = defineTool({
 //   - 主任务模型走 DEFAULT_MAIN_MODELS（qwen 默认 qwen3.5-plus）
 //   - 简单任务模型走 DEFAULT_MODELS（qwen 默认 qwen-turbo，便宜/快）
 var DEFAULT_MODELS = {
-  qwen: 'qwen-turbo', deepseek: 'deepseek-chat', openai: 'gpt-4',
+  qwen: 'qwen-turbo', deepseek: 'deepseek-chat', openai: 'gpt-4', 'openai-responses': 'gpt-4',
   anthropic: 'claude-haiku-4-5', moonshot: 'moonshot-v1-8k', zhipu: 'glm-4', xiaomi: 'mimo-v2.5',
 }
 var DEFAULT_MAIN_MODELS = {
-  qwen: 'qwen3.5-plus', deepseek: 'deepseek-chat', openai: 'gpt-4',
+  qwen: 'qwen3.5-plus', deepseek: 'deepseek-chat', openai: 'gpt-4', 'openai-responses': 'gpt-4',
   anthropic: 'claude-sonnet-4-5', moonshot: 'moonshot-v1-8k', zhipu: 'glm-4', xiaomi: 'mimo-v2.5',
 }
 document.getElementById('provider').addEventListener('sl-change', function() {
@@ -1208,9 +1233,12 @@ document.getElementById('provider').addEventListener('sl-change', function() {
   document.getElementById('model').value = DEFAULT_MAIN_MODELS[this.value] || ''
 })
 function updateProtocolFields() {
-  var anthropic = document.getElementById('protocol').value === BrowserModelConfig.ANTHROPIC_PROTOCOL
+  var protocolValue = document.getElementById('protocol').value
+  var anthropic = protocolValue === BrowserModelConfig.ANTHROPIC_PROTOCOL
+  var responses = protocolValue === BrowserModelConfig.OPENAI_RESPONSES_PROTOCOL
   document.getElementById('anthropicOptions').hidden = !anthropic
   document.getElementById('anthropicDirectNotice').hidden = !anthropic
+  document.getElementById('responsesOptions').hidden = !responses
   document.getElementById('apikey').placeholder = anthropic ? 'sk-ant-…' : 'sk-xxx'
   document.getElementById('anthropicThinkingBudget').disabled = document.getElementById('anthropicThinking').value !== 'enabled'
 }

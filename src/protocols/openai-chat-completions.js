@@ -715,11 +715,28 @@ export function createOpenAIModelStreamAccumulator() {
   return new OpenAIModelStreamAccumulator()
 }
 
-function normalizeOpenAIProtocolOptions({ protocolOptions }) {
+const FOREIGN_CONVENIENCE_OPTION_KEYS = new Set([
+  'openaiResponsesStore',
+  'openaiResponsesInclude',
+  'openaiResponsesReasoningSummary',
+])
+
+function assertNoOpenAIChatConvenienceOptions(convenienceOptions) {
+  if (convenienceOptions === null || typeof convenienceOptions !== 'object') return
+  for (const key of Object.keys(convenienceOptions)) {
+    if (FOREIGN_CONVENIENCE_OPTION_KEYS.has(key)) {
+      throw new TypeError('OpenAI Chat Completions convenience options contains unsupported fields')
+    }
+  }
+}
+
+function normalizeOpenAIProtocolOptions({ protocolOptions, convenienceOptions = {} }) {
+  assertNoOpenAIChatConvenienceOptions(convenienceOptions)
   return protocolOptions
 }
 
-function deriveOpenAIProtocolOptions({ parentOptions, overrides }) {
+function deriveOpenAIProtocolOptions({ parentOptions, overrides, convenienceOptions = {} }) {
+  assertNoOpenAIChatConvenienceOptions(convenienceOptions)
   return {
     ...(parentOptions ?? {}),
     ...(overrides ?? {}),

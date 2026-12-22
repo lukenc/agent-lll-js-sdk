@@ -7,6 +7,9 @@ const PROVIDERS = {
   openai: {
     url: 'https://api.openai.com/v1/chat/completions',
   },
+  'openai-responses': {
+    url: 'https://api.openai.com/v1/responses',
+  },
   deepseek: {
     url: 'https://api.deepseek.com/chat/completions',
   },

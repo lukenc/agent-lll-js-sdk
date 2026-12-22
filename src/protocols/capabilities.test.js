@@ -6,6 +6,7 @@ import { createProviderState } from '../model-io/provider-state.js'
 import {
   ANTHROPIC_MESSAGES_CAPABILITIES,
   OPENAI_CHAT_COMPLETIONS_CAPABILITIES,
+  OPENAI_RESPONSES_CAPABILITIES,
   defineAdapterCapabilities,
   describeModelRequestRequirements,
   preflightAdapterCapabilities,
@@ -13,7 +14,7 @@ import {
 
 // Validates: Requirements 20.14, 20.15, 20.16, 20.17
 describe('adapter capability declarations', () => {
-  it('freezes the complete current OpenAI and Anthropic capability surfaces', () => {
+  it('freezes the complete current OpenAI Chat, Anthropic, and Responses capability surfaces', () => {
     const common = {
       historyModes: ['full-history'],
       continuationIds: false,
@@ -36,9 +37,14 @@ describe('adapter capability declarations', () => {
       ...common,
       providerState: { opaqueReplay: 'turn-bound', retentionHook: true },
     })
+    assert.deepEqual(OPENAI_RESPONSES_CAPABILITIES, {
+      ...common,
+      providerState: { opaqueReplay: 'turn-bound', retentionHook: true },
+    })
 
     assertDeeplyFrozen(OPENAI_CHAT_COMPLETIONS_CAPABILITIES)
     assertDeeplyFrozen(ANTHROPIC_MESSAGES_CAPABILITIES)
+    assertDeeplyFrozen(OPENAI_RESPONSES_CAPABILITIES)
     assert.throws(
       () => ANTHROPIC_MESSAGES_CAPABILITIES.tools.server = true,
       TypeError

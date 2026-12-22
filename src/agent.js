@@ -234,16 +234,22 @@ export class Agent {
    * @param {string} [opts.model='gpt-4'] - 模型名称
    * @param {string} [opts.systemPrompt='You are a helpful assistant.'] - 系统提示词
    * @param {string} [opts.url] - 自定义 API URL
-   * @param {'openai-chat-completions'|'anthropic-messages'} [opts.protocol='openai-chat-completions'] - 主模型线协议
+   * @param {'openai-chat-completions'|'anthropic-messages'|'openai-responses'} [opts.protocol='openai-chat-completions'] - 主模型线协议
    * @param {object} [opts.protocolOptions] - 由所选协议 adapter 独占解释的主模型配置
    * @param {string} [opts.anthropicVersion='2026-10-21'] - Anthropic Messages API 版本 convenience alias
    * @param {string|string[]} [opts.anthropicBeta] - Anthropic beta header convenience alias
    * @param {object} [opts.anthropicThinking] - Anthropic thinking 配置 convenience alias
-   * @param {'openai-chat-completions'|'anthropic-messages'} [opts.simpleProtocol] - 简单任务模型线协议；默认继承主协议
+   * @param {boolean} [opts.openaiResponsesStore] - OpenAI Responses `store` convenience alias
+   * @param {string|string[]} [opts.openaiResponsesInclude] - OpenAI Responses `include` convenience alias
+   * @param {'auto'|'concise'|'detailed'} [opts.openaiResponsesReasoningSummary] - OpenAI Responses reasoning summary convenience alias
+   * @param {'openai-chat-completions'|'anthropic-messages'|'openai-responses'} [opts.simpleProtocol] - 简单任务模型线协议；默认继承主协议
    * @param {object} [opts.simpleProtocolOptions] - 简单任务协议配置
    * @param {string} [opts.simpleAnthropicVersion] - sidecar Anthropic API 版本 convenience alias
    * @param {string|string[]} [opts.simpleAnthropicBeta] - sidecar Anthropic beta convenience alias
    * @param {object} [opts.simpleAnthropicThinking] - sidecar 独立 thinking 配置；主模型 thinking 默认不继承
+   * @param {boolean} [opts.simpleOpenaiResponsesStore] - sidecar OpenAI Responses `store` convenience alias
+   * @param {string|string[]} [opts.simpleOpenaiResponsesInclude] - sidecar OpenAI Responses `include` convenience alias
+   * @param {'auto'|'concise'|'detailed'} [opts.simpleOpenaiResponsesReasoningSummary] - sidecar OpenAI Responses reasoning summary convenience alias
    * @param {import('./tool.js').ToolDef[]} [opts.tools=[]] - 工具列表
    * @param {number} [opts.maxRounds=300] - 最大 ReAct 轮次
    * @param {number} [opts.maxMessages=40] - 记忆窗口大小（仅在使用 SlidingWindowMemory 时生效）
@@ -301,7 +307,7 @@ export class Agent {
    * @param {number} [opts.subagents.maxConcurrent=4] - 每个 depth 层的并发上限
    * @param {number} [opts.subagents.maxDepth=2] - 允许的最大派生深度
    * @param {Record<string, { model?: string, apiKey?: string, url?: string, vision?: boolean,
-   *   reasoningEffort?: string|null, protocol?: 'openai-chat-completions'|'anthropic-messages',
+   *   reasoningEffort?: string|null, protocol?: 'openai-chat-completions'|'anthropic-messages'|'openai-responses',
    *   protocolOptions?: object }>} [opts.subagents.modelAliases] - 模型别名表（默认 fast / main）。`vision` 缺省：未换模型则继承父级，换了模型则 false。
    *   `reasoningEffort` 缺省：解析出的模型与端点同父级时，派生那一刻继承父级的 `reasoningEffort`，否则不发；显式 null = 不发。
    *   未更换 model / URL / apiKey 且未声明协议时继承父 ProtocolTarget；任一调用目标字段变化且未声明协议时回到默认 OpenAI Chat。
@@ -372,6 +378,15 @@ export class Agent {
         : {}),
       ...(opts.anthropicThinking !== undefined
         ? { anthropicThinking: opts.anthropicThinking }
+        : {}),
+      ...(opts.openaiResponsesStore !== undefined
+        ? { openaiResponsesStore: opts.openaiResponsesStore }
+        : {}),
+      ...(opts.openaiResponsesInclude !== undefined
+        ? { openaiResponsesInclude: opts.openaiResponsesInclude }
+        : {}),
+      ...(opts.openaiResponsesReasoningSummary !== undefined
+        ? { openaiResponsesReasoningSummary: opts.openaiResponsesReasoningSummary }
         : {}),
     }, mainAdapter)
 
@@ -469,6 +484,15 @@ export class Agent {
         : {}),
       ...(opts.simpleAnthropicThinking !== undefined
         ? { anthropicThinking: opts.simpleAnthropicThinking }
+        : {}),
+      ...(opts.simpleOpenaiResponsesStore !== undefined
+        ? { openaiResponsesStore: opts.simpleOpenaiResponsesStore }
+        : {}),
+      ...(opts.simpleOpenaiResponsesInclude !== undefined
+        ? { openaiResponsesInclude: opts.simpleOpenaiResponsesInclude }
+        : {}),
+      ...(opts.simpleOpenaiResponsesReasoningSummary !== undefined
+        ? { openaiResponsesReasoningSummary: opts.simpleOpenaiResponsesReasoningSummary }
         : {}),
     }, simpleAdapter)
     // 默认摘要器的测试注入口；生产调用始终走协议中立 invokeModel。

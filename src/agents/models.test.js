@@ -111,8 +111,8 @@ test('协议目标优先级：同目标继承，改目标默认 OpenAI，显式�
 
 test('协议目标解析在构造期拒绝未知协议，且 target 不含 endpoint/model/凭据', () => {
   assert.throws(
-    () => resolveModelAliases(parent, { bad: { protocol: 'openai-responses' } }),
-    /openai-chat-completions, anthropic-messages/,
+    () => resolveModelAliases(parent, { bad: { protocol: 'openai-responses-preview' } }),
+    /openai-chat-completions, anthropic-messages, openai-responses/,
   )
 
   const [resolved] = Object.values(resolveModelAliases(parent, {

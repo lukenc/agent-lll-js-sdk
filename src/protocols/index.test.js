@@ -6,17 +6,20 @@ import * as protocols from './index.js'
 const {
   OPENAI_CHAT_COMPLETIONS_PROTOCOL,
   ANTHROPIC_MESSAGES_PROTOCOL,
+  OPENAI_RESPONSES_PROTOCOL,
   LLM_PROTOCOLS,
   LlmProtocolAdaptationError,
   normalizeProtocol,
 } = protocols
 
-test('protocol registry exposes exactly the two built-in protocol values', () => {
+test('protocol registry exposes exactly the three built-in protocol values', () => {
   assert.equal(OPENAI_CHAT_COMPLETIONS_PROTOCOL, 'openai-chat-completions')
   assert.equal(ANTHROPIC_MESSAGES_PROTOCOL, 'anthropic-messages')
+  assert.equal(OPENAI_RESPONSES_PROTOCOL, 'openai-responses')
   assert.deepEqual(LLM_PROTOCOLS, [
     'openai-chat-completions',
     'anthropic-messages',
+    'openai-responses',
   ])
   assert.equal(Object.isFrozen(LLM_PROTOCOLS), true)
   assert.equal('registerProtocolAdapter' in protocols, false)
@@ -34,6 +37,10 @@ test('normalizeProtocol defaults missing values to OpenAI and preserves built-in
     normalizeProtocol(ANTHROPIC_MESSAGES_PROTOCOL),
     ANTHROPIC_MESSAGES_PROTOCOL,
   )
+  assert.equal(
+    normalizeProtocol(OPENAI_RESPONSES_PROTOCOL),
+    OPENAI_RESPONSES_PROTOCOL,
+  )
 })
 
 test('normalizeProtocol synchronously rejects undeclared protocols with complete diagnostics', () => {
@@ -41,14 +48,15 @@ test('normalizeProtocol synchronously rejects undeclared protocols with complete
 
   assert.throws(
     () => {
-      normalizeProtocol('openai-responses')
+      normalizeProtocol('openai-responses-preview')
       reachedDispatch = true
     },
     (error) => {
       assert.equal(error instanceof TypeError, true)
-      assert.match(error.message, /openai-responses/)
+      assert.match(error.message, /openai-responses-preview/)
       assert.match(error.message, /openai-chat-completions/)
       assert.match(error.message, /anthropic-messages/)
+      assert.match(error.message, /openai-responses/)
       return true
     },
   )

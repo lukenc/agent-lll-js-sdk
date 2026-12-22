@@ -3,10 +3,12 @@ import {
   DEFAULT_ANTHROPIC_VERSION,
   LLM_PROTOCOLS,
   OPENAI_CHAT_COMPLETIONS_PROTOCOL,
+  OPENAI_RESPONSES_PROTOCOL,
 } from '../../src/index.js'
 
 const KEY_ENV_BY_PROVIDER = Object.freeze({
   openai: ['OPENAI_API_KEY'],
+  'openai-responses': ['OPENAI_RESPONSES_API_KEY', 'OPENAI_API_KEY'],
   deepseek: ['DEEPSEEK_API_KEY'],
   anthropic: ['ANTHROPIC_API_KEY'],
   qwen: ['DASHSCOPE_API_KEY', 'QWEN_API_KEY'],
@@ -18,6 +20,7 @@ const KEY_ENV_BY_PROVIDER = Object.freeze({
 
 const DEFAULT_MODEL_BY_PROVIDER = Object.freeze({
   openai: 'gpt-4',
+  'openai-responses': 'gpt-4',
   deepseek: 'deepseek-flash',
   anthropic: 'claude-sonnet-4-5',
   qwen: 'qwen-plus',
@@ -35,6 +38,9 @@ const PATCH_KEYS = new Set([
   'anthropicVersion',
   'anthropicBeta',
   'anthropicThinking',
+  'openaiResponsesStore',
+  'openaiResponsesInclude',
+  'openaiResponsesReasoningSummary',
   'reasoningEffort',
   'maxOutputTokens',
   'vision',
@@ -141,6 +147,43 @@ export function parseDemoAnthropicThinking(value, {
   throw new TypeError(`${label} must be adaptive, enabled, between_tools, disabled, off, or a JSON object`)
 }
 
+function parseOptionalBoolean(value, label) {
+  if (value === undefined || value === null || value === '') return undefined
+  if (typeof value === 'boolean') return value
+  if (/^(1|true|yes|on)$/i.test(value)) return true
+  if (/^(0|false|no|off)$/i.test(value)) return false
+  throw new TypeError(`${label} must be a boolean`)
+}
+
+function parseResponsesStore(value) {
+  return parseOptionalBoolean(value, 'openaiResponsesStore')
+}
+
+function normalizeResponsesInclude(value, label = 'openaiResponsesInclude') {
+  if (value === undefined || value === null || value === '') return undefined
+  const values = Array.isArray(value) ? value : String(value).split(',')
+  const result = []
+  const seen = new Set()
+  for (const item of values) {
+    const include = nonEmptyString(item, `${label} entry`)
+    if (!seen.has(include)) {
+      seen.add(include)
+      result.push(include)
+    }
+  }
+  return result.length > 0 ? result : undefined
+}
+
+function parseResponsesReasoningSummary(value, label = 'openaiResponsesReasoningSummary') {
+  if (value === undefined || value === null || value === '') return undefined
+  const normalized = nonEmptyString(value, label)
+  if (/^(off|omit|none)$/i.test(normalized)) return undefined
+  if (!['auto', 'concise', 'detailed'].includes(normalized)) {
+    throw new TypeError(`${label} must be auto, concise, detailed, or off`)
+  }
+  return normalized
+}
+
 function firstConfiguredProvider(env) {
   for (const [provider, names] of Object.entries(KEY_ENV_BY_PROVIDER)) {
     if (names.some(name => envString(env, name))) return provider
@@ -166,21 +209,35 @@ export function resolveDemoApiKey(env, provider) {
 export function resolveDemoModelConfig(env = process.env) {
   const provider = normalizeProvider(envString(env, 'PROVIDER') ?? firstConfiguredProvider(env))
   const protocol = normalizeProtocol(envString(env, 'PROTOCOL') ?? envString(env, 'LLM_PROTOCOL'))
+  const isResponses = protocol === OPENAI_RESPONSES_PROTOCOL || provider === 'openai-responses'
   const model = envString(env, 'MODEL')
     ?? (provider === 'anthropic' ? envString(env, 'ANTHROPIC_MODEL') : undefined)
+    ?? (isResponses ? envString(env, 'OPENAI_RESPONSES_MODEL') : undefined)
     ?? DEFAULT_MODEL_BY_PROVIDER[provider]
     ?? 'gpt-4'
+  const defaultResponsesUrl = protocol === OPENAI_RESPONSES_PROTOCOL && provider === 'openai'
+    ? 'https://api.openai.com/v1/responses'
+    : undefined
   const url = envString(env, 'LLM_URL')
     ?? (provider === 'anthropic' ? envString(env, 'ANTHROPIC_URL') : undefined)
+    ?? (isResponses ? envString(env, 'OPENAI_RESPONSES_URL') : undefined)
+    ?? defaultResponsesUrl
   const maxOutputTokens = positiveInteger(
     envString(env, 'CONTEXT_MAX_OUTPUT')
       ?? envString(env, 'MAX_OUTPUT_TOKENS')
-      ?? (protocol === ANTHROPIC_MESSAGES_PROTOCOL ? envString(env, 'ANTHROPIC_MAX_TOKENS') : undefined),
+      ?? (protocol === ANTHROPIC_MESSAGES_PROTOCOL ? envString(env, 'ANTHROPIC_MAX_TOKENS') : undefined)
+      ?? (protocol === OPENAI_RESPONSES_PROTOCOL ? envString(env, 'OPENAI_RESPONSES_MAX_TOKENS') : undefined),
     'maxOutputTokens',
     { optional: true },
   )
   const visionRaw = envString(env, 'VISION')
     ?? (protocol === ANTHROPIC_MESSAGES_PROTOCOL ? envString(env, 'ANTHROPIC_VISION') : undefined)
+    ?? (protocol === OPENAI_RESPONSES_PROTOCOL ? envString(env, 'OPENAI_RESPONSES_VISION') : undefined)
+  const responsesStore = parseResponsesStore(envString(env, 'OPENAI_RESPONSES_STORE'))
+  const responsesInclude = normalizeResponsesInclude(envString(env, 'OPENAI_RESPONSES_INCLUDE'))
+  const responsesReasoningSummary = parseResponsesReasoningSummary(
+    envString(env, 'OPENAI_RESPONSES_REASONING_SUMMARY'),
+  )
 
   return Object.freeze({
     provider,
@@ -192,8 +249,14 @@ export function resolveDemoModelConfig(env = process.env) {
     anthropicThinking: parseDemoAnthropicThinking(envString(env, 'ANTHROPIC_THINKING'), {
       budgetTokens: envString(env, 'ANTHROPIC_THINKING_BUDGET'),
     }),
+    ...(responsesStore !== undefined ? { openaiResponsesStore: responsesStore } : {}),
+    ...(responsesInclude !== undefined ? { openaiResponsesInclude: responsesInclude } : {}),
+    ...(responsesReasoningSummary !== undefined
+      ? { openaiResponsesReasoningSummary: responsesReasoningSummary }
+      : {}),
     reasoningEffort: envString(env, 'REASONING_EFFORT')
-      ?? (protocol === ANTHROPIC_MESSAGES_PROTOCOL ? envString(env, 'ANTHROPIC_EFFORT') : undefined),
+      ?? (protocol === ANTHROPIC_MESSAGES_PROTOCOL ? envString(env, 'ANTHROPIC_EFFORT') : undefined)
+      ?? (protocol === OPENAI_RESPONSES_PROTOCOL ? envString(env, 'OPENAI_RESPONSES_EFFORT') : undefined),
     maxOutputTokens,
     vision: booleanValue(visionRaw, 'vision', false),
   })
@@ -225,6 +288,15 @@ export function patchDemoModelConfig(current, patch) {
     ...(Object.hasOwn(patch, 'anthropicThinking')
       ? { anthropicThinking: parseDemoAnthropicThinking(patch.anthropicThinking, { label: 'anthropicThinking' }) }
       : {}),
+    ...(Object.hasOwn(patch, 'openaiResponsesStore')
+      ? { openaiResponsesStore: parseResponsesStore(patch.openaiResponsesStore) }
+      : {}),
+    ...(Object.hasOwn(patch, 'openaiResponsesInclude')
+      ? { openaiResponsesInclude: normalizeResponsesInclude(patch.openaiResponsesInclude) }
+      : {}),
+    ...(Object.hasOwn(patch, 'openaiResponsesReasoningSummary')
+      ? { openaiResponsesReasoningSummary: parseResponsesReasoningSummary(patch.openaiResponsesReasoningSummary) }
+      : {}),
     ...(Object.hasOwn(patch, 'reasoningEffort')
       ? { reasoningEffort: nonEmptyString(patch.reasoningEffort, 'reasoningEffort', { optional: true }) }
       : {}),
@@ -236,6 +308,16 @@ export function patchDemoModelConfig(current, patch) {
       : {}),
   }
   if (next.url === undefined) delete next.url
+  if (next.openaiResponsesStore === undefined) delete next.openaiResponsesStore
+  if (next.openaiResponsesInclude === undefined) delete next.openaiResponsesInclude
+  if (next.openaiResponsesReasoningSummary === undefined) delete next.openaiResponsesReasoningSummary
+  if (
+    next.protocol === OPENAI_RESPONSES_PROTOCOL
+    && next.provider === 'openai'
+    && next.url === undefined
+  ) {
+    next.url = 'https://api.openai.com/v1/responses'
+  }
   return Object.freeze(next)
 }
 
@@ -303,9 +385,18 @@ export function buildDemoModelStatus(config, agent) {
     ? summarizeDemoLlmCall(llmCalls[llmCalls.length - 1])
     : null
   const protocolOptions = agent?.mainTarget?.protocolOptions ?? {}
+  const effectiveProtocol = agent?.mainTarget?.protocol ?? config.protocol
+  const isResponses = effectiveProtocol === OPENAI_RESPONSES_PROTOCOL
+  const responsesStore = isResponses ? (protocolOptions.store ?? config.openaiResponsesStore) : config.openaiResponsesStore
+  const responsesInclude = isResponses && Array.isArray(protocolOptions.include)
+    ? protocolOptions.include.slice()
+    : config.openaiResponsesInclude?.slice() ?? []
+  const responsesSummary = isResponses
+    ? (protocolOptions.reasoningSummary ?? config.openaiResponsesReasoningSummary)
+    : config.openaiResponsesReasoningSummary
   return {
     provider: config.provider,
-    protocol: agent?.mainTarget?.protocol ?? config.protocol,
+    protocol: effectiveProtocol,
     model: agent?.model ?? config.model,
     url: safeEndpointUrl(agent?.url ?? config.url),
     credentialConfigured: Boolean(agent),
@@ -318,6 +409,11 @@ export function buildDemoModelStatus(config, agent) {
         ? protocolOptions.beta.slice()
         : config.anthropicBeta?.slice() ?? [],
       thinking: publicThinking(protocolOptions.thinking ?? config.anthropicThinking),
+    },
+    responses: {
+      store: typeof responsesStore === 'boolean' ? responsesStore : null,
+      include: responsesInclude,
+      reasoningSummary: typeof responsesSummary === 'string' ? responsesSummary : null,
     },
     observability: lastCall,
   }

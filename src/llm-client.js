@@ -936,7 +936,7 @@ export function isRetryableError(err) {
   if (err?.name === 'AbortError') return false
   if (err instanceof LlmStreamIncompleteError) return false
   if (err instanceof LlmApiError) {
-    const directive = anthropicRetryDirective(err)
+    const directive = providerRetryDirective(err)
     if (directive !== null) return directive
     return err.status === 408
       || err.status === 409
@@ -957,9 +957,9 @@ function readErrorHeader(headers, name) {
   return key === undefined ? undefined : headers[key]
 }
 
-/** Anthropic's explicit retry directive overrides status-based defaults. */
-function anthropicRetryDirective(err) {
-  if (err?.protocol !== 'anthropic-messages') return null
+/** Provider explicit retry directives (Anthropic, Responses) override status defaults. */
+function providerRetryDirective(err) {
+  if (err?.protocol !== 'anthropic-messages' && err?.protocol !== 'openai-responses') return null
   const raw = readErrorHeader(err.headers, 'x-should-retry')
   if (typeof raw !== 'string') return null
   const normalized = raw.trim().toLowerCase()
