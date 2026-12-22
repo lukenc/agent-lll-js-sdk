@@ -124,6 +124,28 @@ test('子 agent 继承 knowledgeBase / tokenBudget / hooks，但不继承 memory
   assert.strictEqual(childOpts.apiKey, 'sk-simple')
 })
 
+test('子 agent 构造参数透传已解析 ProtocolTarget，runner 不解释 adapter 私有选项', async () => {
+  const protocolTarget = Object.freeze({
+    protocol: 'anthropic-messages',
+    protocolOptions: Object.freeze({ version: '2026-10-21', nested: Object.freeze({ mode: 'strict' }) }),
+  })
+  const { runner, registry, createAgent } = makeRunner(['ok'])
+  await runner.run(makeHandle(registry, {
+    model: {
+      alias: 'claude', model: 'claude-sonnet', apiKey: 'sk-anthropic',
+      url: 'https://api.anthropic.com/v1/messages', vision: false, protocolTarget,
+    },
+  }), { prompt: 'p' })
+
+  const [childOpts] = createAgent.calls
+  assert.strictEqual(childOpts.protocol, 'anthropic-messages')
+  assert.strictEqual(childOpts.protocolOptions, protocolTarget.protocolOptions)
+  assert.strictEqual('protocolTarget' in childOpts, false,
+    'child Agent should rebuild its target through the public protocol/options boundary')
+  assert.strictEqual(childOpts.hooks.beforeToolCall, parent.hooks.beforeToolCall)
+  assert.strictEqual(childOpts.hooks.afterToolCall, parent.hooks.afterToolCall)
+})
+
 test('tools: "*" 继承父工具集但剔除 agent（canSpawn 为 false）', async () => {
   const { runner, registry, createAgent } = makeRunner(['ok'])
   await runner.run(makeHandle(registry), { prompt: 'p' })

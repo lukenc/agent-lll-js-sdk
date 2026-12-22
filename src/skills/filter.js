@@ -1,12 +1,20 @@
 /**
  * SkillFilter — sidecar LLM 调用,按用户消息对 skill 做 Top-K 相关性排序。
+ * 通过协议中立 ModelRequest / normalized text result 调用简单模型。
  * 独立于 IntentRecognizer。失败 fail-open:返回全量 skills(与
  * IntentRecognizer 失败策略一致)。
  */
 
-import { syncChat } from '../llm-client.js'
+import { invokeModel } from '../llm-client.js'
+import { createModelRequestFromMessages } from '../model-io/model-request.js'
+import { OPENAI_CHAT_COMPLETIONS_PROTOCOL } from '../protocols/index.js'
 import { childContext } from '../telemetry.js'
 import { contentText } from '../content/parts.js'
+
+const DEFAULT_SIDECAR_TARGET = Object.freeze({
+  protocol: OPENAI_CHAT_COMPLETIONS_PROTOCOL,
+  protocolOptions: Object.freeze({}),
+})
 
 const SYSTEM_PROMPT_TEMPLATE =
   'You are a skill selector. Given a user message and a list of skills, ' +
@@ -20,13 +28,15 @@ export class SkillFilter {
    * @param {string} opts.url LLM API endpoint
    * @param {string} opts.apiKey
    * @param {string} opts.model 建议使用 simpleModel;未配置时调用方回退主模型
+   * @param {{protocol:string,protocolOptions:object}} [opts.target] sidecar ProtocolTarget
    */
-  constructor({ url, apiKey, model }) {
+  constructor({ url, apiKey, model, target }) {
     this.url = url
     this.apiKey = apiKey
     this.model = model
-    // 测试注入口(与 Agent._createMCPClient 同款):默认模块级 syncChat。
-    this._syncChat = syncChat
+    this.target = target ?? DEFAULT_SIDECAR_TARGET
+    // 测试注入口；生产默认走协议中立 invokeModel。
+    this._invokeModel = invokeModel
   }
 
   /**
@@ -43,22 +53,25 @@ export class SkillFilter {
         .replace('%TOPK%', String(topK))
         .replace('%SKILLS%', listing)
 
-      const response = await this._syncChat({
-        url: this.url,
-        apiKey: this.apiKey,
-        body: {
-          model: this.model,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userText },
-          ],
-          temperature: 0,
-        },
+      const messages = [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userText },
+      ]
+      const request = createModelRequestFromMessages({
+        model: this.model,
+        messages,
+        generation: { temperature: 0 },
+        target: this.target,
+      })
+      const result = await this._invokeModel({
+        endpoint: { url: this.url, apiKey: this.apiKey },
+        target: this.target,
+        request,
         signal,
         telemetry: { ctx: childContext(telemetry, 'agent.skill_filter') },
       })
 
-      const text = response?.choices?.[0]?.message?.content ?? ''
+      const text = result.text ?? ''
       const start = text.indexOf('[')
       const end = text.lastIndexOf(']')
       if (start < 0 || end <= start) throw new Error('no JSON array in response')

@@ -7,35 +7,57 @@
  */
 
 import { newSpanId, extractUsage } from './telemetry.js'
+import {
+  abortableDelay,
+  abortableOperation,
+  normalizeAbortError,
+  readStreamChunk,
+  throwIfSignalAborted,
+} from './abort.js'
+import { createModelTurnResult } from './model-io/model-result.js'
+import { validateModelStreamEvent } from './model-io/stream-events.js'
+import { validateModelRequest } from './model-io/model-request.js'
+import { preflightAdapterCapabilities } from './protocols/capabilities.js'
+import {
+  OPENAI_CHAT_COMPLETIONS_PROTOCOL,
+  normalizeProtocol,
+  resolveProtocolAdapter,
+} from './protocols/index.js'
+import {
+  LlmApiError,
+  LlmStreamIncompleteError,
+  createOpenAIChatStreamAccumulator,
+  openAIChatTelemetrySystem,
+  parseOpenAIChatHttpError,
+  parseOpenAIChatResponse,
+  parseOpenAIChatSseLine,
+  prepareOpenAIChatRequest,
+} from './protocols/openai-chat-completions.js'
+
+export { LlmApiError, LlmStreamIncompleteError }
 
 // ---------------------------------------------------------------------------
-// Internal helpers — provider reverse-lookup + llm.call event construction.
-//
-// Scope constraint (tasks.md 2.1): we may not modify providers.js, so the
-// URL → system mapping lives inline here and mirrors the static table in
-// providers.js. Custom providers registered via `registerProvider` will
-// fall through to `'unknown'`; that is acceptable default behavior and the
-// caller can map it themselves if needed.
+// Internal helpers — llm.call event construction.
 // ---------------------------------------------------------------------------
-
-function _providerFromUrl(url) {
-  if (typeof url !== 'string' || url.length === 0) return 'unknown'
-  const u = url.toLowerCase()
-  if (u.includes('api.openai.com')) return 'openai'
-  if (u.includes('api.deepseek.com')) return 'deepseek'
-  if (u.includes('api.anthropic.com')) return 'anthropic'
-  if (u.includes('dashscope.aliyuncs.com')) return 'qwen'
-  if (u.includes('api.x.ai')) return 'x-grok'
-  if (u.includes('api.moonshot.cn')) return 'moonshot'
-  if (u.includes('open.bigmodel.cn')) return 'zhipu'
-  if (u.includes('api.xiaomimimo.com')) return 'xiaomi'
-  return 'unknown'
-}
 
 function _classifyError(err) {
   if (err instanceof LlmApiError) return 'api_error'
   if (err && err.name === 'AbortError') return 'aborted'
   return 'exception'
+}
+
+/**
+ * Accept only bounded, printable request identifiers at the common telemetry
+ * boundary. Protocol adapters are responsible for extracting/scrubbing their
+ * own identifiers; this second guard prevents an unsafe adapter value from
+ * becoming a telemetry attribute.
+ */
+function _safeTelemetryRequestId(value) {
+  return typeof value === 'string'
+    && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/.test(value)
+    && !/^sk-/i.test(value)
+    ? value
+    : undefined
 }
 
 /** Build an OTel GenAI-shaped `llm.call` payload. */
@@ -48,8 +70,10 @@ function _buildLlmCallPayload({
   responseModel,
   finishReasons,
   usage,
+  requestId,
   ok,
   error,
+  telemetrySystem,
 }) {
   const u = usage ?? {
     input_tokens: null,
@@ -58,7 +82,7 @@ function _buildLlmCallPayload({
     reasoning_tokens: null,
   }
   const payload = {
-    'gen_ai.system': _providerFromUrl(url),
+    'gen_ai.system': telemetrySystem ?? openAIChatTelemetrySystem(url),
     'gen_ai.request.model': body?.model ?? null,
     'gen_ai.request.max_tokens': body?.max_tokens ?? body?.max_completion_tokens ?? null,
     'gen_ai.response.model': responseModel ?? null,
@@ -74,8 +98,490 @@ function _buildLlmCallPayload({
     spanId,
     parentSpanId: ctx.parentSpanId ?? null,
   }
+  const safeRequestId = _safeTelemetryRequestId(requestId)
+  if (safeRequestId !== undefined) {
+    payload['gen_ai.response.request_id'] = safeRequestId
+  }
   if (!ok) payload.error = error
   return payload
+}
+
+function _assertPlainObject(value, label) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError(`${label} must be a plain object`)
+  }
+  const prototype = Object.getPrototypeOf(value)
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw new TypeError(`${label} must be a plain object`)
+  }
+}
+
+function _normalizeEndpoint(endpoint) {
+  _assertPlainObject(endpoint, 'endpoint')
+  if (typeof endpoint.url !== 'string' || endpoint.url.length === 0) {
+    throw new TypeError('endpoint.url must be a non-empty string')
+  }
+  if (typeof endpoint.apiKey !== 'string') {
+    throw new TypeError('endpoint.apiKey must be a string')
+  }
+  return endpoint
+}
+
+function _resolveModelInvocation({ request, target, stream }) {
+  validateModelRequest(request)
+  const selectedTarget = target ?? request.target ?? {
+    protocol: OPENAI_CHAT_COMPLETIONS_PROTOCOL,
+    protocolOptions: {},
+  }
+  _assertPlainObject(selectedTarget, 'target')
+  const protocol = normalizeProtocol(selectedTarget.protocol)
+  const protocolOptions = selectedTarget.protocolOptions ?? {}
+  _assertPlainObject(protocolOptions, 'target.protocolOptions')
+
+  if (target && request.target && request.target.protocol !== protocol) {
+    throw new TypeError('target.protocol must match ModelRequest.target.protocol')
+  }
+
+  const normalizedTarget = { protocol, protocolOptions }
+  const adapter = resolveProtocolAdapter(protocol)
+  if (adapter === null || typeof adapter !== 'object' || Array.isArray(adapter)) {
+    throw new TypeError('selected protocol adapter must be an object')
+  }
+  for (const hook of ['prepareRequest', 'parseResponse', 'createStreamAccumulator', 'parseHttpError']) {
+    if (typeof adapter[hook] !== 'function') {
+      throw new TypeError(`selected protocol adapter.${hook} must be a function`)
+    }
+  }
+  if (typeof adapter.telemetrySystem !== 'function') {
+    throw new TypeError('selected protocol adapter.telemetrySystem must be a function')
+  }
+
+  preflightAdapterCapabilities(adapter.capabilities, request, {
+    stream: stream
+      ? {
+          itemLifecycle: true,
+          textDelta: true,
+          reasoningDelta: true,
+          localToolArgumentsDelta: true,
+        }
+      : false,
+  })
+  return { adapter, target: normalizedTarget }
+}
+
+async function _dispatchModelRequestOnce({
+  endpoint,
+  adapter,
+  target,
+  request,
+  stream,
+  runtime,
+  signal,
+}) {
+  throwIfSignalAborted(signal)
+  const prepared = await adapter.prepareRequest({
+    apiKey: endpoint.apiKey,
+    request,
+    target,
+    stream,
+    runtime,
+  })
+  _assertPlainObject(prepared, 'adapter prepared request')
+  if (typeof prepared.method !== 'string' || prepared.method.length === 0) {
+    throw new TypeError('adapter prepared request.method must be a non-empty string')
+  }
+  _assertPlainObject(prepared.headers, 'adapter prepared request.headers')
+  throwIfSignalAborted(signal)
+
+  let response
+  try {
+    response = await fetch(endpoint.url, {
+      method: prepared.method,
+      headers: prepared.headers,
+      body: JSON.stringify(prepared.wireBody),
+      signal,
+    })
+  } catch (error) {
+    throw normalizeAbortError(error, signal) ?? error
+  }
+  throwIfSignalAborted(signal)
+  if (!response.ok) {
+    const error = await abortableOperation(adapter.parseHttpError({
+      response,
+      request,
+      target,
+      requestContext: prepared.requestContext ?? null,
+    }), signal, () => response.body?.cancel())
+    throwIfSignalAborted(signal)
+    throw error
+  }
+  return { response, prepared }
+}
+
+function _modelTelemetryBody(request) {
+  return {
+    model: request.model,
+    ...(request.generation?.maxOutputTokens !== undefined
+      ? { max_tokens: request.generation.maxOutputTokens }
+      : {}),
+  }
+}
+
+function _modelFinishReasons(result, adapter) {
+  if (typeof adapter?.telemetryFinishReasons === 'function') {
+    const reasons = adapter.telemetryFinishReasons(result)
+    if (!Array.isArray(reasons)) {
+      throw new TypeError('adapter.telemetryFinishReasons must return an array')
+    }
+    return reasons.filter(reason => typeof reason === 'string')
+  }
+  const reason = result?.termination?.providerReason ?? result?.termination?.kind
+  return typeof reason === 'string' ? [reason] : []
+}
+
+function _emitModelTelemetry({
+  ctx,
+  spanId,
+  startedAt,
+  adapter,
+  endpoint,
+  request,
+  result,
+  usage,
+  requestId,
+  ok,
+  error,
+}) {
+  if (!ctx) return
+  ctx.bus.emit(
+    'llm.call',
+    _buildLlmCallPayload({
+      ctx,
+      spanId,
+      url: endpoint.url,
+      body: _modelTelemetryBody(request),
+      durationMs: performance.now() - startedAt,
+      responseModel: result?.model ?? null,
+      finishReasons: result ? _modelFinishReasons(result, adapter) : [],
+      usage: result?.usage ?? usage ?? null,
+      requestId: result?.requestId ?? requestId,
+      ok,
+      error,
+      telemetrySystem: adapter.telemetrySystem(endpoint.url),
+    })
+  )
+}
+
+function _toEventArray(value, label) {
+  if (value === undefined || value === null) return []
+  const events = Array.isArray(value) ? value : [value]
+  for (const event of events) validateModelStreamEvent(event)
+  return events
+}
+
+/**
+ * Decode protocol-neutral SSE frames. The transport owns only SSE framing;
+ * JSON and event semantics remain in the selected protocol adapter.
+ */
+async function* _iterateSseFrames(body, { signal } = {}) {
+  if (!body || typeof body.getReader !== 'function') {
+    throw new TypeError('stream response body must provide getReader()')
+  }
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let eventName = ''
+  let dataLines = []
+
+  const takeFrame = () => {
+    if (dataLines.length === 0) {
+      eventName = ''
+      return null
+    }
+    const frame = {
+      event: eventName || null,
+      data: dataLines.join('\n'),
+    }
+    eventName = ''
+    dataLines = []
+    return frame
+  }
+
+  const acceptLine = line => {
+    const frames = []
+    if (line.endsWith('\r')) line = line.slice(0, -1)
+    if (line === '') {
+      const frame = takeFrame()
+      if (frame) frames.push(frame)
+      return frames
+    }
+    if (line.startsWith(':')) return frames
+
+    const separator = line.indexOf(':')
+    const field = separator === -1 ? line : line.slice(0, separator)
+    let value = separator === -1 ? '' : line.slice(separator + 1)
+    if (value.startsWith(' ')) value = value.slice(1)
+
+    if (field === 'event') {
+      if (dataLines.length > 0) {
+        const frame = takeFrame()
+        if (frame) frames.push(frame)
+      }
+      eventName = value
+    } else if (field === 'data') {
+      // Retain the historical tolerance for data-only providers that omit the
+      // blank line between JSON records. Named events keep standard multiline
+      // data behavior until their terminating blank line.
+      if (!eventName && dataLines.length > 0) {
+        const frame = takeFrame()
+        if (frame) frames.push(frame)
+      }
+      dataLines.push(value)
+    }
+    return frames
+  }
+
+  try {
+    while (true) {
+      const { done, value } = await readStreamChunk(reader, signal)
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop()
+      for (const line of lines) {
+        for (const frame of acceptLine(line)) yield frame
+      }
+    }
+
+    buffer += decoder.decode()
+    if (buffer) {
+      for (const frame of acceptLine(buffer)) yield frame
+    }
+    const finalFrame = takeFrame()
+    if (finalFrame) yield finalFrame
+  } finally {
+    reader.releaseLock()
+  }
+}
+
+/**
+ * Internal synchronous model invocation. The request/result boundary is
+ * protocol-neutral; the selected adapter exclusively owns wire encoding,
+ * response decoding, HTTP errors, capabilities, and telemetry identity.
+ */
+export async function invokeModel({
+  endpoint,
+  target,
+  request,
+  signal,
+  telemetry,
+  runtime,
+}) {
+  endpoint = _normalizeEndpoint(endpoint)
+  const invocation = _resolveModelInvocation({ request, target, stream: false })
+  const { adapter } = invocation
+  const ctx = telemetry?.ctx || null
+  const spanId = ctx ? newSpanId() : null
+  if (ctx) telemetry.onLlmSpanStart?.(spanId)
+  const startedAt = ctx ? performance.now() : 0
+
+  try {
+    const result = await withRetry(async () => {
+      const { response, prepared } = await _dispatchModelRequestOnce({
+        endpoint,
+        adapter,
+        target: invocation.target,
+        request,
+        stream: false,
+        runtime,
+        signal,
+      })
+      let parsed
+      try {
+        parsed = await abortableOperation(adapter.parseResponse({
+          response,
+          headers: response.headers,
+          request,
+          target: invocation.target,
+          requestContext: prepared.requestContext ?? null,
+        }), signal, () => response.body?.cancel())
+      } catch (error) {
+        throw normalizeAbortError(error, signal) ?? error
+      }
+      throwIfSignalAborted(signal)
+      return createModelTurnResult(parsed)
+    }, { signal })
+    _emitModelTelemetry({
+      ctx,
+      spanId,
+      startedAt,
+      adapter,
+      endpoint,
+      request,
+      result,
+      ok: true,
+    })
+    return result
+  } catch (err) {
+    _emitModelTelemetry({
+      ctx,
+      spanId,
+      startedAt,
+      adapter,
+      endpoint,
+      request,
+      requestId: err?.requestId,
+      ok: false,
+      error: {
+        type: _classifyError(err),
+        message: err?.message || String(err),
+      },
+    })
+    throw err
+  }
+}
+
+/**
+ * Internal streaming model invocation. All yielded values are
+ * ModelStreamEvent objects, and a successful stream ends with exactly one
+ * terminal result event.
+ */
+export async function* iterateModel({
+  endpoint,
+  target,
+  request,
+  signal,
+  telemetry,
+  runtime,
+  validateCompletion = true,
+}) {
+  endpoint = _normalizeEndpoint(endpoint)
+  const invocation = _resolveModelInvocation({ request, target, stream: true })
+  const { adapter } = invocation
+  const ctx = telemetry?.ctx || null
+  const spanId = ctx ? newSpanId() : null
+  if (ctx) telemetry.onLlmSpanStart?.(spanId)
+  const startedAt = ctx ? performance.now() : 0
+  let latestUsage = null
+  let consumerVisible = false
+  let telemetryEmitted = false
+
+  try {
+    for (let attempt = 0; ; attempt++) {
+      latestUsage = null
+      let terminalResult = null
+      let sawResult = false
+
+      const consume = async value => {
+        const visible = []
+        for (const event of _toEventArray(await value, 'adapter stream events')) {
+          if (sawResult) {
+            throw new TypeError('model stream events must end after their single result event')
+          }
+          if (event.type === 'usage') latestUsage = event.usage
+          if (event.type === 'result') {
+            sawResult = true
+            terminalResult = createModelTurnResult(event.result)
+          } else {
+            visible.push(event)
+          }
+        }
+        return visible
+      }
+
+      try {
+        const { response, prepared } = await _dispatchModelRequestOnce({
+          endpoint,
+          adapter,
+          target: invocation.target,
+          request,
+          stream: true,
+          runtime,
+          signal,
+        })
+        const accumulator = adapter.createStreamAccumulator({
+          headers: response.headers,
+          request,
+          target: invocation.target,
+          requestContext: prepared.requestContext ?? null,
+          validateCompletion,
+        })
+        if (
+          accumulator === null
+          || typeof accumulator !== 'object'
+          || typeof accumulator.accept !== 'function'
+          || typeof accumulator.finish !== 'function'
+        ) {
+          throw new TypeError('adapter.createStreamAccumulator must return accept/finish methods')
+        }
+
+        for await (const frame of _iterateSseFrames(response.body, { signal })) {
+          for (const event of await consume(accumulator.accept(frame))) {
+            consumerVisible = true
+            yield event
+          }
+        }
+        for (const event of await consume(accumulator.finish({ validateCompletion }))) {
+          consumerVisible = true
+          yield event
+        }
+
+        if (!terminalResult) {
+          throw new TypeError('model stream ended without its required result event')
+        }
+
+        _emitModelTelemetry({
+          ctx,
+          spanId,
+          startedAt,
+          adapter,
+          endpoint,
+          request,
+          result: terminalResult,
+          ok: true,
+        })
+        telemetryEmitted = true
+        consumerVisible = true
+        yield { type: 'result', result: terminalResult }
+        return
+      } catch (error) {
+        const err = normalizeAbortError(error, signal) ?? error
+        if (!consumerVisible && attempt < 3 && isRetryableError(err)) {
+          await abortableDelay(computeRetryDelayMs(err, attempt), signal)
+          continue
+        }
+        throw err
+      }
+    }
+  } catch (err) {
+    if (!telemetryEmitted) {
+      _emitModelTelemetry({
+        ctx,
+        spanId,
+        startedAt,
+        adapter,
+        endpoint,
+        request,
+        usage: latestUsage,
+        requestId: err?.requestId,
+        ok: false,
+        error: {
+          type: _classifyError(err),
+          message: err?.message || String(err),
+        },
+      })
+    }
+    throw err
+  }
+}
+
+function _assertLegacyProtocol(protocol) {
+  const selected = normalizeProtocol(protocol)
+  if (selected !== OPENAI_CHAT_COMPLETIONS_PROTOCOL) {
+    throw new TypeError(
+      `Low-level legacy projection for protocol ${JSON.stringify(selected)} is not available yet`,
+    )
+  }
 }
 
 /**
@@ -103,7 +609,16 @@ function _buildLlmCallPayload({
  *   - { type: 'usage', usage: Usage_Object } — emitted at most once per stream
  *   - { type: 'done', response: object } — 最终重构的非流式等价响应（含 usage）
  */
-export async function* streamChatIter({ url, apiKey, body, signal, telemetry, validateCompletion = true }) {
+export async function* streamChatIter({
+  url,
+  apiKey,
+  body,
+  signal,
+  telemetry,
+  validateCompletion = true,
+  protocol,
+}) {
+  _assertLegacyProtocol(protocol)
   const ctx = telemetry?.ctx || null
   // Stopwatch + span id are only meaningful when ctx is present. Keep the
   // zero-telemetry path free of observable side effects.
@@ -114,40 +629,30 @@ export async function* streamChatIter({ url, apiKey, body, signal, telemetry, va
     telemetry.onLlmSpanStart?.(spanId)
   }
 
-  const collected = {
-    content: '',
-    reasoning: '',
-    toolCalls: new Map(),
-    finishReason: null,
-    usage: null,
-    responseModel: null,
-  }
-  let usageYielded = false
-  let parsedChunkCount = 0
+  const accumulator = createOpenAIChatStreamAccumulator()
 
   try {
     // 只对初始连接重试，流开始后不重试（已经 yield 了部分数据）
     const response = await withRetry(async () => {
-      // 强制开启 stream_options.include_usage，让 OpenAI 兼容流式接口（OpenAI /
-      // DeepSeek / Qwen-dashscope / Moonshot / Zhipu / x-grok）在 [DONE] 前
-      // 多吐一帧带 `usage` 的 chunk。调用方已传入 stream_options 时尊重其设置，
-      // 仅补齐缺失的 include_usage 字段，避免覆盖 include_reasoning 等同级选项。
-      const streamOpts = { ...(body.stream_options || {}) }
-      if (streamOpts.include_usage == null) streamOpts.include_usage = true
-      const mergedBody = { ...body, stream: true, stream_options: streamOpts }
+      const request = prepareOpenAIChatRequest({
+        apiKey,
+        body,
+        stream: true,
+        projectMessages: false,
+      })
       const resp = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify(mergedBody),
+        method: request.method,
+        headers: request.headers,
+        body: JSON.stringify(request.wireBody),
         signal,
       })
 
       if (!resp.ok) {
-        const errorBody = await resp.text().catch(() => '')
-        throw new LlmApiError(resp.status, errorBody, Object.fromEntries(resp.headers.entries()))
+        throw await abortableOperation(
+          parseOpenAIChatHttpError(resp),
+          signal,
+          () => resp.body?.cancel(),
+        )
       }
 
       return resp
@@ -159,7 +664,7 @@ export async function* streamChatIter({ url, apiKey, body, signal, telemetry, va
 
     try {
       while (true) {
-        const { done, value } = await reader.read()
+        const { done, value } = await readStreamChunk(reader, signal)
         if (done) break
 
         buffer += decoder.decode(value, { stream: true })
@@ -167,85 +672,22 @@ export async function* streamChatIter({ url, apiKey, body, signal, telemetry, va
         buffer = lines.pop()
 
         for (const line of lines) {
-          if (!line.startsWith('data:')) continue
-          const data = line.slice(5).trim()
-          if (data === '[DONE]' || !data) continue
-
-          let json
-          try { json = JSON.parse(data) } catch { continue }
-          parsedChunkCount++
-
-          // Capture the response model from the first chunk that carries it
-          // (some providers include it on every chunk; we only need it once).
-          if (collected.responseModel == null && typeof json.model === 'string') {
-            collected.responseModel = json.model
-          }
-
-          // Detect provider-emitted usage chunks — must run before the
-          // `delta` gate below because OpenAI-compat providers often ship
-          // usage on a final chunk with empty choices/no delta.
-          if (json.usage && !usageYielded) {
-            const u = extractUsage(json)
-            collected.usage = u
-            usageYielded = true
-            yield { type: 'usage', usage: u }
-          }
-
-          const choice = json.choices?.[0]
-          if (choice?.finish_reason) collected.finishReason = choice.finish_reason
-
-          const delta = choice?.delta
-          if (!delta) continue
-
-          if (delta.reasoning_content) {
-            collected.reasoning += delta.reasoning_content
-            yield { type: 'reasoning', content: delta.reasoning_content }
-          }
-
-          if (delta.content) {
-            collected.content += delta.content
-            yield { type: 'delta', content: delta.content }
-          }
-
-          if (delta.tool_calls) {
-            for (const tc of delta.tool_calls) {
-              const idx = tc.index ?? 0
-              if (!collected.toolCalls.has(idx)) {
-                collected.toolCalls.set(idx, { id: '', type: 'function', name: '', arguments: '' })
-              }
-              const acc = collected.toolCalls.get(idx)
-              if (tc.id) acc.id = tc.id
-              if (tc.type) acc.type = tc.type
-              if (tc.function?.name) acc.name = tc.function.name
-              if (tc.function?.arguments) acc.arguments += tc.function.arguments
-              yield { type: 'tool_call', index: idx, toolCall: { ...acc } }
-            }
-          }
+          const parsed = parseOpenAIChatSseLine(line)
+          if (parsed == null) continue
+          for (const event of accumulator.accept(parsed.value)) yield event
         }
       }
     } finally {
       reader.releaseLock()
     }
 
-    // 语义层完整性校验（对齐 openai-node finalizeChatCompletion / Anthropic
-    // message_stop 检测）：OpenAI 兼容流正常完成时，最后一个内容 chunk 的
-    // finish_reason 必非空。传输层无法区分"干净的提前断开"和正常结束，
-    // 只能在这里判。零 chunk 恒为错误，不受开关控制。
-    if (parsedChunkCount === 0) {
-      throw new LlmStreamIncompleteError({ chunkCount: 0, partialContentLength: 0 })
-    }
-    if (validateCompletion && collected.finishReason == null) {
-      throw new LlmStreamIncompleteError({
-        chunkCount: parsedChunkCount,
-        partialContentLength: collected.content.length,
-      })
-    }
+    const reconstructed = accumulator.finish({ validateCompletion })
 
     // Success path — emit `llm.call` right before the terminal `done` yield
     // so the span appears in the trace in the expected order.
     if (ctx) {
       const durationMs = performance.now() - startPerfNow
-      const finishReasons = collected.finishReason != null ? [collected.finishReason] : []
+      const finishReasons = accumulator.finishReason != null ? [accumulator.finishReason] : []
       ctx.bus.emit(
         'llm.call',
         _buildLlmCallPayload({
@@ -254,19 +696,19 @@ export async function* streamChatIter({ url, apiKey, body, signal, telemetry, va
           url,
           body,
           durationMs,
-          responseModel: collected.responseModel,
+          responseModel: accumulator.responseModel,
           finishReasons,
-          usage: collected.usage,
+          usage: accumulator.usage,
           ok: true,
         })
       )
     }
 
-    yield { type: 'done', response: reconstructResponse(collected) }
+    yield { type: 'done', response: reconstructed }
   } catch (err) {
     if (ctx) {
       const durationMs = performance.now() - startPerfNow
-      const finishReasons = collected.finishReason != null ? [collected.finishReason] : []
+      const finishReasons = accumulator.finishReason != null ? [accumulator.finishReason] : []
       ctx.bus.emit(
         'llm.call',
         _buildLlmCallPayload({
@@ -275,11 +717,11 @@ export async function* streamChatIter({ url, apiKey, body, signal, telemetry, va
           url,
           body,
           durationMs,
-          responseModel: collected.responseModel,
+          responseModel: accumulator.responseModel,
           finishReasons,
           // Usage may still be populated if a usage chunk arrived before the
           // failure (unlikely but possible); otherwise nulls.
-          usage: collected.usage,
+          usage: accumulator.usage,
           ok: false,
           error: {
             type: _classifyError(err),
@@ -308,9 +750,28 @@ export async function* streamChatIter({ url, apiKey, body, signal, telemetry, va
  * @param {function} [opts.onToolCall] - 工具调用增量回调 (index, toolCall) => void
  * @returns {Promise<object>} 重构后的非流式响应 JSON
  */
-export async function streamChat({ url, apiKey, body, signal, telemetry, validateCompletion, onDelta, onReasoning, onToolCall }) {
+export async function streamChat({
+  url,
+  apiKey,
+  body,
+  signal,
+  telemetry,
+  validateCompletion,
+  protocol,
+  onDelta,
+  onReasoning,
+  onToolCall,
+}) {
   let response = null
-  for await (const event of streamChatIter({ url, apiKey, body, signal, telemetry, validateCompletion })) {
+  for await (const event of streamChatIter({
+    url,
+    apiKey,
+    body,
+    signal,
+    telemetry,
+    validateCompletion,
+    protocol,
+  })) {
     switch (event.type) {
       case 'delta': onDelta?.(event.content); break
       case 'reasoning': onReasoning?.(event.content); break
@@ -337,7 +798,8 @@ export async function streamChat({ url, apiKey, body, signal, telemetry, validat
  *   falsy, this function is byte-for-byte equivalent to the pre-telemetry
  *   implementation.
  */
-export async function syncChat({ url, apiKey, body, signal, telemetry }) {
+export async function syncChat({ url, apiKey, body, signal, telemetry, protocol }) {
+  _assertLegacyProtocol(protocol)
   const ctx = telemetry?.ctx || null
 
   // Fast path — zero telemetry overhead and identical observable behavior to
@@ -345,22 +807,32 @@ export async function syncChat({ url, apiKey, body, signal, telemetry }) {
   // wrapper below does not run.
   if (!ctx) {
     return withRetry(async () => {
+      const request = prepareOpenAIChatRequest({
+        apiKey,
+        body,
+        stream: false,
+        projectMessages: false,
+      })
       const response = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({ ...body, stream: false }),
+        method: request.method,
+        headers: request.headers,
+        body: JSON.stringify(request.wireBody),
         signal,
       })
 
       if (!response.ok) {
-        const errorBody = await response.text().catch(() => '')
-        throw new LlmApiError(response.status, errorBody, Object.fromEntries(response.headers.entries()))
+        throw await abortableOperation(
+          parseOpenAIChatHttpError(response),
+          signal,
+          () => response.body?.cancel(),
+        )
       }
 
-      return response.json()
+      return abortableOperation(
+        parseOpenAIChatResponse(response),
+        signal,
+        () => response.body?.cancel(),
+      )
     }, { signal })
   }
 
@@ -370,22 +842,32 @@ export async function syncChat({ url, apiKey, body, signal, telemetry }) {
 
   try {
     const raw = await withRetry(async () => {
+      const request = prepareOpenAIChatRequest({
+        apiKey,
+        body,
+        stream: false,
+        projectMessages: false,
+      })
       const response = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({ ...body, stream: false }),
+        method: request.method,
+        headers: request.headers,
+        body: JSON.stringify(request.wireBody),
         signal,
       })
 
       if (!response.ok) {
-        const errorBody = await response.text().catch(() => '')
-        throw new LlmApiError(response.status, errorBody, Object.fromEntries(response.headers.entries()))
+        throw await abortableOperation(
+          parseOpenAIChatHttpError(response),
+          signal,
+          () => response.body?.cancel(),
+        )
       }
 
-      return response.json()
+      return abortableOperation(
+        parseOpenAIChatResponse(response),
+        signal,
+        () => response.body?.cancel(),
+      )
     }, { signal })
 
     const durationMs = performance.now() - startPerfNow
@@ -434,69 +916,6 @@ export async function syncChat({ url, apiKey, body, signal, telemetry }) {
   }
 }
 
-/** 重构为非流式等价响应 — 对应 StreamingFcCollector.reconstructResponse */
-function reconstructResponse(collected) {
-  const message = {}
-  if (collected.content) message.content = collected.content
-  if (collected.reasoning) message.reasoning_content = collected.reasoning
-  if (collected.toolCalls.size > 0) {
-    message.tool_calls = [...collected.toolCalls.values()].map(tc => ({
-      id: tc.id,
-      type: tc.type,
-      function: { name: tc.name, arguments: tc.arguments },
-    }))
-  }
-  // Always include `usage` on the reconstructed response (Requirement 7.4).
-  // When no provider usage chunk arrived, every sub-field is `null`.
-  const usage = collected.usage ?? {
-    input_tokens: null,
-    output_tokens: null,
-    cached_tokens: null,
-    reasoning_tokens: null,
-  }
-  return {
-    choices: [{
-      message,
-      finish_reason: collected.finishReason ?? null,
-    }],
-    usage,
-  }
-}
-
-export class LlmApiError extends Error {
-  constructor(status, body, headers = null) {
-    super(`LLM API error ${status}: ${body.slice(0, 200)}`)
-    this.status = status
-    this.body = body
-    /** 小写键的响应头普通对象（Headers.entries() 产物），或 null。 */
-    this.headers = headers
-  }
-}
-
-export class LlmStreamIncompleteError extends Error {
-  constructor({ chunkCount, partialContentLength }) {
-    super(
-      chunkCount === 0
-        ? 'LLM stream ended without sending any chunks'
-        : `LLM stream ended prematurely: no finish_reason received after ${chunkCount} chunk(s), ` +
-          `${partialContentLength} char(s) of partial content. The connection was likely cut by ` +
-          'the server or a proxy — retry the request. If your provider legitimately omits ' +
-          'finish_reason, pass { validateStreamCompletion: false } to the Agent (or ' +
-          'validateCompletion: false to streamChatIter).',
-    )
-    // Finding M-9: `.name` is a cross-package contract — app code
-    // (e.g. edu-desktop-app's agent-handlers.ts) matches on
-    // `err.name === 'LlmStreamIncompleteError'` rather than `instanceof`,
-    // because symlinked/monorepo installs of this package can produce dual
-    // class identities (two copies of this module, so `instanceof` fails
-    // across the package boundary) while `.name` survives. Do not rename
-    // this string without checking downstream consumers.
-    this.name = 'LlmStreamIncompleteError'
-    this.chunkCount = chunkCount
-    this.partialContentLength = partialContentLength
-  }
-}
-
 const RETRY_BACKOFF_CAP_MS = 8_000
 const RETRY_AFTER_CAP_MS = 60_000
 
@@ -517,12 +936,36 @@ export function isRetryableError(err) {
   if (err?.name === 'AbortError') return false
   if (err instanceof LlmStreamIncompleteError) return false
   if (err instanceof LlmApiError) {
-    return err.status === 408 || err.status === 409 || err.status === 429 || err.status >= 500
+    const directive = anthropicRetryDirective(err)
+    if (directive !== null) return directive
+    return err.status === 408
+      || err.status === 409
+      || err.status === 429
+      || (err.status >= 500 && err.status <= 599)
   }
   return (
-    err instanceof TypeError &&
-    (err.message.includes('fetch failed') || err.message.includes('terminated') || err.cause != null)
+    err instanceof TypeError
+    && (err.message.includes('fetch failed') || err.message.includes('terminated') || err.cause != null)
   )
+}
+
+function readErrorHeader(headers, name) {
+  if (!headers || typeof headers !== 'object') return undefined
+  const direct = headers[name]
+  if (direct !== undefined) return direct
+  const key = Object.keys(headers).find(candidate => candidate.toLowerCase() === name)
+  return key === undefined ? undefined : headers[key]
+}
+
+/** Anthropic's explicit retry directive overrides status-based defaults. */
+function anthropicRetryDirective(err) {
+  if (err?.protocol !== 'anthropic-messages') return null
+  const raw = readErrorHeader(err.headers, 'x-should-retry')
+  if (typeof raw !== 'string') return null
+  const normalized = raw.trim().toLowerCase()
+  if (normalized === 'true') return true
+  if (normalized === 'false') return false
+  return null
 }
 
 /**
@@ -539,14 +982,24 @@ export function computeRetryDelayMs(err, attempt, baseDelayMs = 500) {
 
 function retryAfterMs(headers) {
   if (!headers) return null
-  const ms = parseFloat(headers['retry-after-ms'])
-  if (Number.isFinite(ms) && ms >= 0) return ms
-  const raw = headers['retry-after']
+  const milliseconds = parseRetryDelayNumber(readErrorHeader(headers, 'retry-after-ms'))
+  if (milliseconds !== null) return milliseconds
+
+  const raw = readErrorHeader(headers, 'retry-after')
   if (raw == null) return null
-  const secs = parseFloat(raw)
-  if (Number.isFinite(secs) && secs >= 0) return secs * 1000
-  const untilMs = Date.parse(raw) - Date.now()
+  const seconds = parseRetryDelayNumber(raw)
+  if (seconds !== null) return seconds * 1000
+
+  const untilMs = Date.parse(String(raw)) - Date.now()
   return Number.isFinite(untilMs) && untilMs >= 0 ? untilMs : null
+}
+
+function parseRetryDelayNumber(value) {
+  if (typeof value !== 'string' && typeof value !== 'number') return null
+  const text = String(value).trim()
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(text)) return null
+  const number = Number(text)
+  return Number.isFinite(number) && number >= 0 ? number : null
 }
 
 /**
@@ -560,12 +1013,13 @@ function retryAfterMs(headers) {
  */
 export async function withRetry(fn, { maxRetries = 3, baseDelayMs = 500, signal } = {}) {
   for (let attempt = 0; ; attempt++) {
+    throwIfSignalAborted(signal)
     try {
       return await fn()
-    } catch (err) {
+    } catch (error) {
+      const err = normalizeAbortError(error, signal) ?? error
       if (!isRetryableError(err) || attempt >= maxRetries) throw err
-      signal?.throwIfAborted()
-      await new Promise(r => setTimeout(r, computeRetryDelayMs(err, attempt, baseDelayMs)))
+      await abortableDelay(computeRetryDelayMs(err, attempt, baseDelayMs), signal)
     }
   }
 }

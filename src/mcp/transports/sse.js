@@ -18,13 +18,17 @@
  * 注册表。`createMCPClient` 在需要时 `await import('./sse.js')` 懒加载,
  * 与注册无冲突(见 `./index.js` 头注释)。
  *
- * ## 端点解析与 fallback
+ * ## 端点协商
  *
- * 为避免 send() 在 `event: endpoint` 之前被调用时拿到 undefined,工厂在构
- * 造时先把 `endpointUrl` 初始化为 `url + '/messages'`(保守 fallback);若
- * server 随后发来更具体的 `event: endpoint` 帧,则用其值覆盖。server 发
- * 送 endpoint 的 `data` 可以是绝对 URL 或相对 URL,后者按 `new URL(data, url)`
- * 解析。
+ * 规范要求 server 在 GET 流上**先**发 `event: endpoint`,data 是 POST 地址(常带
+ * `?sessionId=...`),相对地址按 `new URL(data, url)` 解析。`send()` 一律**等到**这个
+ * 事件再发 —— 早先的实现先往猜测的 `<url>/messages` 发,连官方 SSE server 就是 404。
+ * 端点必须与 GET 地址同源,否则视为被劫持,直接关闭。
+ *
+ * ## 鉴权
+ *
+ * `headers` 可以是函数(每次请求现取);`authProvider` 走 `./http-auth.js` 的 OAuth 流程,
+ * GET 与 POST 都可能收到 401。
  *
  * ## 错误分类
  *
@@ -41,8 +45,10 @@
  */
 
 import { codec } from '../codec.js'
+import { MCPAuthRequiredError } from '../errors.js'
 import { _setBuiltinTransport } from './index.js'
 import { createSseParser } from './sse-parser.js'
+import { createHttpAuth, drainResponse } from './http-auth.js'
 
 /**
  * 合并两个 AbortSignal — 返回的新 signal 在任一上游 abort 时同步 abort.
@@ -109,22 +115,6 @@ function resolveEndpointUrl(baseUrl, endpointValue, fallback) {
 }
 
 /**
- * 构造默认 POST endpoint fallback: `baseUrl + '/messages'`.
- * 处理 baseUrl 是否以 `/` 结尾,避免 `//messages` 双斜杠.
- *
- * @param {string} baseUrl
- * @returns {string}
- */
-function defaultMessagesEndpoint(baseUrl) {
-  try {
-    return new URL('messages', baseUrl.endsWith('/') ? baseUrl : baseUrl + '/').href
-  } catch {
-    // baseUrl 不合法?退回字符串拼接,后续 POST 会失败并由上层错误路径处理.
-    return baseUrl + (baseUrl.endsWith('/') ? 'messages' : '/messages')
-  }
-}
-
-/**
  * legacy SSE transport 工厂.
  *
  * 参数契约(对应 `CreateMCPClientOptions` 的 `transport: 'sse'` 分支):
@@ -156,9 +146,16 @@ export function sseFactory(options) {
   }
 
   const baseUrl = options.url
-  const userHeaders = (options.headers && typeof options.headers === 'object')
-    ? options.headers
-    : null
+  const fetchFn = typeof options.fetch === 'function' ? options.fetch : globalThis.fetch
+  const httpAuth = createHttpAuth({
+    url: baseUrl,
+    headers: options.headers,
+    authProvider: options.authProvider,
+    fetchFn,
+  })
+  const endpointTimeoutMs = typeof options.endpointTimeoutMs === 'number' && options.endpointTimeoutMs > 0
+    ? options.endpointTimeoutMs
+    : 30000
 
   /** 用于主动 abort 底层 fetch / reader 的 controller. close() 时触发. */
   const abortController = new AbortController()
@@ -179,10 +176,17 @@ export function sseFactory(options) {
   /** close() 幂等 Promise. */
   let closePromise = null
 
-  /** POST endpoint:保守 fallback 初始化,server 发 endpoint 事件后覆盖. */
-  let endpointUrl = defaultMessagesEndpoint(baseUrl)
-  /** 标志位:是否收到过显式 endpoint 事件(调试/观察用,非必需). */
-  let endpointAnnounced = false
+  /** POST endpoint:收到 `event: endpoint` 之前为 null,send() 会等它. */
+  let endpointUrl = null
+  /** endpoint 到达 / GET 流失败时 settle;send() 统一 await 它. */
+  let resolveEndpoint
+  let rejectEndpoint
+  const endpointReady = new Promise((resolve, reject) => {
+    resolveEndpoint = resolve
+    rejectEndpoint = reject
+  })
+  // 没有 send 在等时,失败的 endpointReady 不该变成 unhandled rejection。
+  endpointReady.catch(() => {})
 
   /** SSE 解析器实例;close() 时需要调用它的 close() 让 events 迭代结束. */
   const parser = createSseParser()
@@ -197,6 +201,7 @@ export function sseFactory(options) {
     if (closed) return
     closed = true
     closeReason = reason ?? null
+    rejectEndpoint(reason?.cause instanceof Error ? reason.cause : new Error('sse transport: closed'))
     // 通知 SSE 解析器停止,以便流消费循环能自然退出.
     try { parser.close() } catch { /* 已关闭 / 其他竞态 — 忽略 */ }
     if (onCloseCb) {
@@ -227,21 +232,26 @@ export function sseFactory(options) {
   ;(async () => {
     let response
     try {
-      const getHeaders = {
-        ...(userHeaders ?? {}),
-        Accept: 'text/event-stream',
+      for (let attempt = 0; ; attempt++) {
+        response = await fetchFn(baseUrl, {
+          method: 'GET',
+          headers: await httpAuth.buildHeaders({ Accept: 'text/event-stream' }),
+          signal: mergedController.signal,
+        })
+        const challenge = await httpAuth.readChallenge(response)
+        if (!challenge) break
+        await drainResponse(response)
+        if (attempt > 0) {
+          throw new MCPAuthRequiredError({ serverUrl: baseUrl, reason: challenge.reason, scope: challenge.scope })
+        }
+        await httpAuth.handleChallenge(challenge) // 需要用户授权时抛 MCPAuthRequiredError
       }
-      response = await fetch(baseUrl, {
-        method: 'GET',
-        headers: getHeaders,
-        signal: mergedController.signal,
-      })
     } catch (err) {
       // AbortError 来自主动 close() 或用户 signal — 静默退出,fireClose 由
       // close() / 上游 signal 路径单独处理.
       if (err && err.name === 'AbortError') return
-      fireError({ kind: 'transport_error', cause: err })
-      fireClose({ kind: 'transport_error', cause: err })
+      if (!(err instanceof MCPAuthRequiredError)) fireError({ kind: 'transport_error', cause: err })
+      fireClose({ kind: err instanceof MCPAuthRequiredError ? 'auth_required' : 'transport_error', cause: err })
       return
     }
 
@@ -291,8 +301,15 @@ export function sseFactory(options) {
       for await (const evt of parser.events) {
         // 控制帧:server 首次握手时告知 POST endpoint.
         if (evt.event === 'endpoint') {
-          endpointUrl = resolveEndpointUrl(baseUrl, evt.data, endpointUrl)
-          endpointAnnounced = true
+          const resolved = resolveEndpointUrl(baseUrl, evt.data, null)
+          if (!resolved || !sameOrigin(resolved, baseUrl)) {
+            const err = new Error('sse transport: endpoint must be a same-origin URL')
+            fireError({ kind: 'transport_error', cause: err })
+            fireClose({ kind: 'transport_error', cause: err })
+            return
+          }
+          endpointUrl = resolved
+          resolveEndpoint(resolved)
           continue
         }
         // 数据帧:`event: message` 或缺省(无 event 字段)都视为 JSON-RPC 消息.
@@ -350,23 +367,32 @@ export function sseFactory(options) {
     }
     // 形状断言 + 单行 JSON 输出.
     const body = codec.encode(msg)
-    const postHeaders = {
-      ...(userHeaders ?? {}),
-      'Content-Type': 'application/json',
-      Accept: 'application/json, text/event-stream',
-    }
+    const target = await waitForEndpoint()
 
     let response
     try {
-      response = await fetch(endpointUrl, {
-        method: 'POST',
-        headers: postHeaders,
-        body,
-        signal: mergedController.signal,
-      })
+      for (let attempt = 0; ; attempt++) {
+        response = await fetchFn(target, {
+          method: 'POST',
+          headers: await httpAuth.buildHeaders({
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+          }),
+          body,
+          signal: mergedController.signal,
+        })
+        const challenge = await httpAuth.readChallenge(response)
+        if (!challenge) break
+        await drainResponse(response)
+        if (attempt > 0) {
+          throw new MCPAuthRequiredError({ serverUrl: baseUrl, reason: challenge.reason, scope: challenge.scope })
+        }
+        await httpAuth.handleChallenge(challenge)
+      }
     } catch (err) {
       // AbortError 通常意味着 close() 已触发,不再升级为 transport_error.
-      if (err && err.name === 'AbortError') {
+      // 鉴权失败只让这一次请求失败,连接本身仍可用(宿主授权后可继续)。
+      if (err && (err.name === 'AbortError' || err instanceof MCPAuthRequiredError)) {
         throw err
       }
       fireError({ kind: 'transport_error', cause: err })
@@ -391,6 +417,22 @@ export function sseFactory(options) {
     } catch {
       // body 读取失败无关紧要 — 2xx 已经是成功信号.
     }
+  }
+
+  /**
+   * 等 server 通告 POST 端点。GET 流失败 / 关闭时随之失败,超时给出明确错误。
+   *
+   * @returns {Promise<string>}
+   */
+  function waitForEndpoint() {
+    if (endpointUrl) return Promise.resolve(endpointUrl)
+    let timer
+    const timeout = new Promise((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`sse transport: server did not announce a POST endpoint within ${endpointTimeoutMs}ms`))
+      }, endpointTimeoutMs)
+    })
+    return Promise.race([endpointReady, timeout]).finally(() => clearTimeout(timer))
   }
 
   function onMessage(cb) {
@@ -441,6 +483,14 @@ export function sseFactory(options) {
   }
 
   return { send, onMessage, onError, onClose, close }
+}
+
+function sameOrigin(a, b) {
+  try {
+    return new URL(a).origin === new URL(b).origin
+  } catch {
+    return false
+  }
 }
 
 // 自注册到内置 transport 注册表. 必须在模块加载时同步完成,以便

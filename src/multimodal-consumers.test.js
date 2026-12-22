@@ -45,11 +45,12 @@ describe('text-only consumers use the text projection', () => {
   })
 
   it('skill filter sends the text projection', async () => {
-    let body
+    let request
     const f = new SkillFilter({ url: 'u', apiKey: 'k', model: 'm' })
-    f._syncChat = async ({ body: b }) => { body = b; return { choices: [{ message: { content: '["a"]' } }] } }
+    f._invokeModel = async ({ request: r }) => { request = r; return { text: '["a"]' } }
     await f.filter([{ type: 'text', text: 'pick' }, PNG], [{ name: 'a', description: 'd' }])
-    assert.match(body.messages.at(-1).content, /^pick\n\[image png/)
+    assert.match(request.input.at(-1).content, /^pick\n\[image png/)
+    assert.ok(!JSON.stringify(request).includes(B64))
   })
 
   it('history search indexes the text projection, not base64', () => {

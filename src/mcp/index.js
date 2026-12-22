@@ -35,6 +35,7 @@
 import { MCP_Client } from './client.js'
 import {
   UnsupportedTransportError,
+  MCPClosedError,
 } from './errors.js'
 import {
   resolveTransport,
@@ -121,7 +122,7 @@ function deriveServerName(options) {
   if (t === 'stdio' && typeof options.command === 'string') {
     return `stdio:${options.command}`
   }
-  if ((t === 'http' || t === 'streamable-http') && typeof options.url === 'string') {
+  if ((t === 'http' || t === 'streamable-http' || t === 'auto') && typeof options.url === 'string') {
     return `http:${options.url}`
   }
   if (t === 'sse' && typeof options.url === 'string') {
@@ -215,9 +216,7 @@ export async function createMCPClient(options) {
     throw makeAbortError()
   }
 
-  // 应用默认值。注意 `??` 只在 undefined / null 时回落到默认值,空对象 {}
-  // 或空字符串 '' 仍然尊重调用方的显式传入(即便那可能是 bug 也不是本工厂的
-  // 职责去纠正,让下游校验报错)。
+  // 应用默认值。`??` 只在 undefined / null 时回落,显式传入的空值交给下游校验。
   const clientOptions = {
     clientInfo: options.clientInfo ?? { name: DEFAULT_CLIENT_NAME, version: await readPkgVersion() },
     protocolVersion: options.protocolVersion ?? DEFAULT_PROTOCOL_VERSION,
@@ -226,23 +225,44 @@ export async function createMCPClient(options) {
     onClose: options.onClose,
     onToolsChanged: options.onToolsChanged,
   }
+  for (const key of PASSTHROUGH_CLIENT_OPTIONS) {
+    if (options[key] !== undefined) clientOptions[key] = options[key]
+  }
 
   const serverName = deriveServerName(options)
 
-  // 懒加载内置 transport,触发自注册(见 ensureBuiltinTransportLoaded 注释)。
-  await ensureBuiltinTransportLoaded(options.transport)
+  if (options.transport === 'auto') {
+    return connectAuto(options, clientOptions, serverName)
+  }
+  return connectWith(options.transport, options, clientOptions, serverName)
+}
 
-  const factory = resolveTransport(options.transport)
+/**
+ * 传给 MCP_Client 的可选项(见 createMCPClient 文档);transport 专属选项
+ * (url / command / headers / authProvider …)由 transport factory 自己读。
+ */
+const PASSTHROUGH_CLIENT_OPTIONS = Object.freeze([
+  'roots', 'sampling', 'samplingTools', 'elicitation', 'elicitationModes', 'capabilities',
+  'onLog', 'logLevel', 'onProgress', 'onNotification',
+  'onResourceUpdated', 'onResourcesChanged', 'onPromptsChanged', 'onElicitationComplete', 'onTaskStatus',
+  'resetTimeoutOnProgress', 'maxTotalTimeoutMs', 'validateStructuredContent', 'pingIntervalMs',
+  'preferTasks', 'taskTtlMs', 'taskPollIntervalMs', 'taskTimeoutMs',
+])
+
+async function connectWith(transportName, options, clientOptions, serverName) {
+  await ensureBuiltinTransportLoaded(transportName)
+
+  const factory = resolveTransport(transportName)
   if (!factory) {
     throw new UnsupportedTransportError(
-      String(options.transport),
+      String(transportName),
       listRegisteredTransportNames()
     )
   }
 
-  // 让 transport factory 自由决定如何解释 options(url / command / headers / env 等)。
-  // factory 抛错会原样透出;MCP_Client 还未构造,没有需要清理的 pending / 子进程。
-  const transport = factory(options)
+  // Factories may be synchronous (HTTP/custom) or lazy-async (Node-only stdio).
+  // Awaiting preserves both forms and keeps Node built-ins out of the browser bundle startup path.
+  const transport = await factory({ ...options, transport: transportName })
 
   const client = new MCP_Client({
     transport,
@@ -250,13 +270,72 @@ export async function createMCPClient(options) {
     options: clientOptions,
   })
 
-  // handshake 失败时:
-  //   - `_performHandshake` 内部已经完成 transport.close() + state→closed 的收敛;
-  //   - 抛出的错误已归一化为 MCPProtocolError / AbortError / MCPClosedError 其中之一;
-  //   - 调用方不会观察到"半初始化"的 client 实例泄漏。
+  // 握手失败时 `_performHandshake` 已关闭 transport、状态落到 closed,错误已归一化。
   await client._performHandshake()
 
   return client
+}
+
+/**
+ * 只给了 URL、不知道是哪种 HTTP 传输时(规范 "Backwards Compatibility" 一节):
+ * 先按 Streamable HTTP 发 initialize;收到 400 / 404 / 405 再退回传统 HTTP+SSE。
+ * 鉴权要求、网络错误等其他失败不回退,原样抛出。
+ */
+async function connectAuto(options, clientOptions, serverName) {
+  try {
+    const client = await connectWith('http', options, clientOptions, serverName)
+    client.transportName = 'http'
+    return client
+  } catch (err) {
+    const status = err instanceof MCPClosedError ? err.cause?.status : undefined
+    if (status !== 400 && status !== 404 && status !== 405) throw err
+    if (options.signal?.aborted) throw err
+  }
+  const client = await connectWith('sse', options, clientOptions, serverName)
+  client.transportName = 'sse'
+  return client
+}
+
+/**
+ * 用户在浏览器里完成授权后,用回调里的 code 换 token。之后重新 `createMCPClient`
+ * (或 `MCPManager.finishAuth`)即可连上。
+ *
+ * @param {{
+ *   url: string,                 // MCP 服务端地址(与连接时一致)
+ *   authProvider: object,        // 连接时用的同一个 provider
+ *   callbackUrl?: string,        // 授权回调的完整 URL(或 query 串),会校验 state
+ *   authorizationCode?: string,  // 已经拆出来的 code(不校验 state)
+ *   fetch?: typeof fetch,
+ * }} params
+ * @returns {Promise<void>}
+ */
+export async function finishMcpAuth({ url, authProvider, callbackUrl, authorizationCode, fetch: fetchFn } = {}) {
+  if (typeof url !== 'string' || !authProvider) {
+    throw new TypeError('finishMcpAuth: url and authProvider are required')
+  }
+  const { auth, parseAuthorizationCallback, OAuthError } = await import('./auth/index.js')
+  let code = authorizationCode
+  if (callbackUrl !== undefined) {
+    const parsed = parseAuthorizationCallback(callbackUrl)
+    if (parsed.error) {
+      throw new OAuthError(`authorization was not granted: ${parsed.error}`, {
+        error: parsed.error,
+        errorDescription: parsed.errorDescription,
+      })
+    }
+    const expected = typeof authProvider.expectedState === 'function' ? await authProvider.expectedState() : undefined
+    if (expected !== undefined && expected !== null && parsed.state !== expected) {
+      throw new OAuthError('authorization callback state does not match', { error: 'invalid_state' })
+    }
+    code = parsed.code
+  }
+  if (typeof code !== 'string' || code.length === 0) {
+    throw new TypeError('finishMcpAuth: no authorization code')
+  }
+  const outcome = await auth(authProvider, { serverUrl: url, authorizationCode: code, fetchFn })
+  if (outcome !== 'AUTHORIZED') {
+    throw new OAuthError('authorization code exchange did not complete', { error: 'authorization_incomplete' })
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -267,14 +346,37 @@ export async function createMCPClient(options) {
 // 有意不再导出 —— 内部代码直接从 `./transports/index.js` 取用。
 // ─────────────────────────────────────────────────────────────────────────────
 
-export { MCP_Client } from './client.js'
+export { MCP_Client, SUPPORTED_PROTOCOL_VERSIONS, MCP_ERROR_CODES, MCP_LOG_LEVELS } from './client.js'
 export {
   UnsupportedTransportError,
   MCPClosedError,
   MCPRequestError,
   MCPProtocolError,
+  MCPAuthRequiredError,
+  MCPConfigError,
 } from './errors.js'
 export { registerTransport } from './transports/index.js'
+export { MCPManager, MCP_RESOURCE_TOOL_NAMES } from './manager.js'
+export { parseMcpConfig, expandVariables } from './config.js'
+export { createLlmSamplingHandler } from './sampling.js'
+export { createLoopbackOAuthCallback, createFileAuthStorage } from './auth-callback.js'
+export {
+  MCP_AUTH_STORAGE_KEYS,
+  MCP_AUTH_KEY_PREFIX,
+  assertMCPAuthStorage,
+  createLocalStorageAuthStorage,
+  createIndexedDBAuthStorage,
+  createIpcAuthStorage,
+  createSafeStorageAuthStorage,
+  runMCPAuthStorageConformance,
+} from './auth/storage.js'
+export {
+  createOAuthProvider,
+  createMemoryAuthStorage,
+  OAuthError,
+  parseWWWAuthenticate,
+  parseAuthorizationCallback,
+} from './auth/index.js'
 export {
   MCP_TOOL_METADATA_KEYS,
   attachMcpToolMetadata,

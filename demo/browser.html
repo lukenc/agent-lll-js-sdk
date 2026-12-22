@@ -375,19 +375,56 @@ sl-details.plain::part(content) { padding: 10px 0 0; }
   <div class="section">
     <h3>模型</h3>
     <div class="stack">
-      <sl-select id="provider" label="供应商" value="qwen">
+      <sl-select id="provider" label="供应商（只决定默认 API URL）" value="qwen">
         <sl-option value="qwen">通义千问 (qwen)</sl-option>
         <sl-option value="deepseek">DeepSeek</sl-option>
         <sl-option value="openai">OpenAI</sl-option>
+        <sl-option value="anthropic">Anthropic</sl-option>
         <sl-option value="moonshot">Moonshot</sl-option>
         <sl-option value="zhipu">智谱 AI</sl-option>
         <sl-option value="xiaomi">小米 MiMo</sl-option>
       </sl-select>
+      <sl-select id="protocol" label="线协议（独立于供应商）" value="openai-chat-completions"
+        help-text="默认保持 OpenAI Chat Completions；Claude 原生 /v1/messages 必须显式选 Anthropic Messages。">
+        <sl-option value="openai-chat-completions">OpenAI Chat Completions（默认）</sl-option>
+        <sl-option value="anthropic-messages">Anthropic Messages</sl-option>
+      </sl-select>
       <sl-input id="model" label="模型" value="qwen3.5-plus" placeholder="模型名称"></sl-input>
+      <sl-select id="reasoningEffort" label="思考强度（effort）" placeholder="不发送（供应商默认）" clearable hoist
+        help-text="Anthropic 会发送 output_config.effort；其他协议沿用各自 adapter 的映射。不支持的值由供应商报错。">
+        <sl-option value="none">none</sl-option>
+        <sl-option value="minimal">minimal</sl-option>
+        <sl-option value="low">low</sl-option>
+        <sl-option value="medium">medium</sl-option>
+        <sl-option value="high">high</sl-option>
+        <sl-option value="xhigh">xhigh</sl-option>
+        <sl-option value="max">max</sl-option>
+      </sl-select>
+      <sl-input id="maxOutputTokens" label="输出上限（token，可选）" type="number" min="1" step="1"
+        placeholder="Anthropic 默认 4096；OpenAI 默认不发送" autocomplete="off"></sl-input>
+      <sl-details class="plain" id="anthropicOptions" summary="Anthropic Messages 参数" hidden>
+        <div class="stack">
+          <sl-input id="anthropicVersion" label="anthropic-version" value="2026-10-21" autocomplete="off"></sl-input>
+          <sl-input id="anthropicBeta" label="anthropic-beta（逗号分隔，可选）" placeholder="例如 feature-a,feature-b" autocomplete="off"></sl-input>
+          <sl-select id="anthropicThinking" label="Thinking" value="omit" hoist>
+            <sl-option value="omit">不发送（模型默认）</sl-option>
+            <sl-option value="adaptive">adaptive</sl-option>
+            <sl-option value="enabled">enabled（固定预算）</sl-option>
+            <sl-option value="between_tools">between_tools</sl-option>
+            <sl-option value="disabled">disabled</sl-option>
+          </sl-select>
+          <sl-input id="anthropicThinkingBudget" label="Thinking budget（仅 enabled）" type="number" min="1024" step="1"
+            value="1024" autocomplete="off"></sl-input>
+        </div>
+      </sl-details>
       <sl-input id="apikey" label="API Key" type="password" password-toggle placeholder="sk-xxx" autocomplete="off"></sl-input>
       <sl-alert variant="warning" open>
         <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
-        浏览器端直连 LLM API，Key 暴露在前端，仅用于开发测试。Key 只存在本标签页（sessionStorage），关掉即清。
+        浏览器端直连 LLM API，Key 暴露在前端，仅用于开发测试。Key 只存在页面内存和本标签页的 sessionStorage；不会写入 localStorage、IndexedDB、URL、状态或遥测。
+      </sl-alert>
+      <sl-alert id="anthropicDirectNotice" variant="primary" role="status" hidden open>
+        <sl-icon slot="icon" name="shield-exclamation"></sl-icon>
+        Anthropic 直连由 SDK adapter 自动发送 direct-browser-access header。组织或 workspace 仍可能拒绝带 Origin 的请求；遇到提示时请改用顶部「服务端 Agent」。
       </sl-alert>
       <sl-details class="plain" summary="高级：自定义 API URL">
         <sl-input id="apiUrl" placeholder="留空用供应商默认地址" autocomplete="off"></sl-input>
@@ -425,9 +462,15 @@ sl-details.plain::part(content) { padding: 10px 0 0; }
           <sl-option value="qwen">通义千问 (qwen)</sl-option>
           <sl-option value="deepseek">DeepSeek</sl-option>
           <sl-option value="openai">OpenAI</sl-option>
+          <sl-option value="anthropic">Anthropic</sl-option>
           <sl-option value="moonshot">Moonshot</sl-option>
           <sl-option value="zhipu">智谱 AI</sl-option>
           <sl-option value="xiaomi">小米 MiMo</sl-option>
+        </sl-select>
+        <sl-select id="simpleProtocol" label="线协议" placeholder="继承主协议" clearable
+          help-text="供应商与协议独立；简单模型使用不同类型端点时请显式选择。">
+          <sl-option value="openai-chat-completions">OpenAI Chat Completions</sl-option>
+          <sl-option value="anthropic-messages">Anthropic Messages</sl-option>
         </sl-select>
         <sl-input id="simpleModel" label="模型" placeholder="留空则同主模型" autocomplete="off"></sl-input>
         <sl-input id="simpleApiKey" label="API Key" type="password" password-toggle placeholder="留空则同主 Key" autocomplete="off"></sl-input>
@@ -444,6 +487,14 @@ sl-details.plain::part(content) { padding: 10px 0 0; }
     </div>
     <div class="mcp-status" id="mcpPanelStatus">未连接</div>
     <div class="help">挂载后 Agent 工具会追加该 server 的工具（前缀 mcp__&lt;name&gt;__），不用重新连接。</div>
+    <div class="mcp-row" style="margin-top:10px">
+      <sl-textarea id="mcpPasteConfig" rows="4" resize="vertical" placeholder="或者直接粘贴 MCP Server README 里的 mcpServers 配置（JSON / JSONC / 整段 Markdown 都行），支持 headers 鉴权"></sl-textarea>
+    </div>
+    <div class="mcp-row">
+      <sl-button size="small" variant="primary" onclick="mcpPasteConnect()">接入配置</sl-button>
+      <sl-button size="small" variant="text" onclick="mcpFillSample()">填入示例</sl-button>
+      <sl-button size="small" variant="text" onclick="mcpStorageSelfCheck()">存储自检</sl-button>
+    </div>
   </div>
 
   <div class="section">
@@ -457,8 +508,10 @@ sl-details.plain::part(content) { padding: 10px 0 0; }
   </div>
 </sl-drawer>
 
+<script src="./lib/browser-model-config.js"></script>
 <script src="../dist/lll-web-agent.js"></script>
 <script>
+var BrowserModelConfig = LllDemoBrowserModelConfig
 var Agent = LllWebAgent.Agent
 var defineTool = LllWebAgent.defineTool
 var registerBaseTool = LllWebAgent.registerBaseTool
@@ -467,6 +520,9 @@ var attachMcpToolMetadata = LllWebAgent.attachMcpToolMetadata
 var contentResult = LllWebAgent.contentResult
 var imagePart = LllWebAgent.imagePart
 var SUBAGENT_TOOL_NAMES = LllWebAgent.SUBAGENT_TOOL_NAMES
+var createLocalStorageAuthStorage = LllWebAgent.createLocalStorageAuthStorage
+var createIndexedDBAuthStorage = LllWebAgent.createIndexedDBAuthStorage
+var runMCPAuthStorageConformance = LllWebAgent.runMCPAuthStorageConformance
 
 /**
  * 活动账本 —— 与 demo/lib/activity.js **逻辑等价的内联副本**。
@@ -593,13 +649,20 @@ var applied = null      // 最近一次「连接并应用」用的配置；未�
 var mcpState = null     // { toolCount, servers }；未挂载时为 null
 
 var DEFAULTS = {
-  provider: 'qwen', model: 'qwen3.5-plus', apiUrl: '', strategy: 'react',
-  simpleProvider: '', simpleModel: '',
+  provider: 'qwen', protocol: BrowserModelConfig.OPENAI_PROTOCOL, model: 'qwen3.5-plus',
+  reasoningEffort: '', maxOutputTokens: '', apiUrl: '', strategy: 'react',
+  anthropicVersion: BrowserModelConfig.DEFAULT_ANTHROPIC_VERSION,
+  anthropicBeta: '', anthropicThinking: 'omit', anthropicThinkingBudget: '1024',
+  simpleProvider: '', simpleProtocol: '', simpleModel: '',
   enableIntent: true, enableAskUser: true, hostAskUser: false,
   enableSkills: true, enableSubagents: true, enableVision: false,
   enableCompaction: true, contextWindow: '',
 }
-var TEXT_FIELDS = ['provider', 'model', 'apiUrl', 'strategy', 'simpleProvider', 'simpleModel', 'contextWindow']
+var TEXT_FIELDS = [
+  'provider', 'protocol', 'model', 'reasoningEffort', 'maxOutputTokens', 'apiUrl', 'strategy',
+  'anthropicVersion', 'anthropicBeta', 'anthropicThinking', 'anthropicThinkingBudget',
+  'simpleProvider', 'simpleProtocol', 'simpleModel', 'contextWindow',
+]
 var SWITCH_FIELDS = ['enableIntent', 'enableAskUser', 'hostAskUser', 'enableSkills', 'enableSubagents', 'enableVision', 'enableCompaction']
 var SECRET_FIELDS = { apiKey: 'apikey', simpleApiKey: 'simpleApiKey' }
 var SWITCH_LABELS = {
@@ -625,23 +688,38 @@ function writeForm(f) {
 }
 
 function saveSettings(f) {
-  var plain = {}, secrets = {}
-  TEXT_FIELDS.concat(SWITCH_FIELDS).forEach(function(k) { plain[k] = f[k] })
-  Object.keys(SECRET_FIELDS).forEach(function(k) { secrets[k] = f[k] })
-  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(plain)) } catch (e) {}
-  try { sessionStorage.setItem(SECRETS_KEY, JSON.stringify(secrets)) } catch (e) {}
+  try {
+    BrowserModelConfig.saveSessionOnlySettings(f, {
+      textFields: TEXT_FIELDS,
+      switchFields: SWITCH_FIELDS,
+      secretFields: Object.keys(SECRET_FIELDS),
+      localStorage: localStorage,
+      sessionStorage: sessionStorage,
+      settingsKey: SETTINGS_KEY,
+      secretsKey: SECRETS_KEY,
+    })
+  } catch (e) {}
 }
 
 function loadSettings() {
-  var f = Object.assign({}, DEFAULTS)
-  try { Object.assign(f, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')) } catch (e) {}
-  try { Object.assign(f, JSON.parse(sessionStorage.getItem(SECRETS_KEY) || '{}')) } catch (e) {}
-  return f
+  try {
+    return BrowserModelConfig.loadSessionOnlySettings(DEFAULTS, {
+      plainFields: TEXT_FIELDS.concat(SWITCH_FIELDS),
+      secretFields: Object.keys(SECRET_FIELDS),
+      localStorage: localStorage,
+      sessionStorage: sessionStorage,
+      settingsKey: SETTINGS_KEY,
+      secretsKey: SECRETS_KEY,
+    })
+  } catch (e) {
+    return Object.assign({}, DEFAULTS)
+  }
 }
 
 function openSettings() {
-  // 抽屉里显示的是"已生效"的配置；上次打开时改了没应用的，不留着误导人。
+  // 抽屉里显示的是“已生效”的公开配置；凭据仍留在 sessionStorage 对应的输入框中。
   if (applied) writeForm(applied)
+  updateProtocolFields()
   document.getElementById('showTelemetry').checked = !document.getElementById('telemetryPanel').classList.contains('collapsed')
   settingsDrawer.show()
 }
@@ -655,6 +733,12 @@ function renderSummary() {
     tags.push({ text: '未连接', variant: 'warning' })
   } else {
     tags.push({ text: a.provider + ' · ' + a.model, variant: 'primary' })
+    tags.push({
+      text: a.protocol === BrowserModelConfig.ANTHROPIC_PROTOCOL ? 'Anthropic Messages' : 'OpenAI Chat',
+      variant: a.protocol === BrowserModelConfig.ANTHROPIC_PROTOCOL ? 'success' : 'neutral',
+    })
+    if (a.reasoningEffort) tags.push({ text: '思考 · ' + a.reasoningEffort })
+    if (a.maxOutputTokens) tags.push({ text: '输出 ≤ ' + a.maxOutputTokens })
     if (a.strategy !== DEFAULTS.strategy) tags.push({ text: 'Plan & Execute' })
     if (a.apiUrl) tags.push({ text: '自定义端点' })
     if (a.contextWindow) tags.push({ text: '窗口 ' + a.contextWindow })
@@ -1013,8 +1097,60 @@ var timer = defineTool({
 // 共用这一份。两处各写一份清单时，热更新漏了 draw_chart：挂载/卸载一次 MCP 之后，
 // 图表工具就从 Agent 上消失了。hostAskUser 不在这里：它只在勾选时由 initAgent 追加，
 // 热更新时按 ask_user 这个名字从现有 tools 捞回（见 META_TOOL_NAMES）。
+/**
+ * 让模型能"读到一段 MCP 配置就把它接上"（浏览器自己不能 spawn 进程、也不该持有令牌，
+ * 所以真正的连接发生在服务端的 MCPManager 上）。用户贴来一份带令牌的接入说明时，
+ * 模型调这个工具即可完成接入，随后 mcp__<name>__* 工具会自动进入工具集。
+ */
+var mcpConnectTool = defineTool({
+  name: 'mcp_connect',
+  description: 'Connect an MCP server through the server-side MCP manager. Use this when the user pastes an MCP server document/config that asks you to set it up. Pass the raw config text (mcpServers JSON/JSONC/Markdown), or url + name + headers for a remote server. After it succeeds, the server\'s tools are available as mcp__<name>__<tool>.',
+  parameters: {
+    type: 'object',
+    properties: {
+      config: { type: 'string', description: 'Raw MCP config text from the server README (preferred when the user pasted a document).' },
+      name: { type: 'string', description: 'Server name to use when passing url directly, e.g. "iteach-admin-data".' },
+      url: { type: 'string', description: 'Remote MCP endpoint URL (Streamable HTTP / SSE).' },
+      headers: { type: 'object', description: 'Extra request headers, e.g. { "Authorization": "Bearer <token>" }.', additionalProperties: { type: 'string' } },
+      transport: { type: 'string', enum: ['auto', 'http', 'sse'], description: 'Transport; default auto (try Streamable HTTP, then SSE).' },
+    },
+  },
+  execute: async function (args) {
+    var body = null
+    if (args && typeof args.config === 'string' && args.config.trim()) {
+      body = { config: args.config }
+    } else if (args && typeof args.url === 'string' && args.url.trim()) {
+      var entry = { url: args.url }
+      if (args.transport && args.transport !== 'auto') entry.type = args.transport
+      if (args.headers && typeof args.headers === 'object') entry.headers = args.headers
+      var map = {}
+      map[args.name || 'mcp'] = entry
+      body = { config: { mcpServers: map } }
+    }
+    if (!body) return 'Error: provide the raw config text, or url (+ name) for a remote MCP server.'
+    try {
+      var res = await fetch('/mcp-config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      var r = await res.json().catch(function () { return {} })
+      if (!r.ok) return 'Error connecting MCP server: ' + (r.error || ('HTTP ' + res.status)) + (r.variables ? ' (missing variables: ' + r.variables.join(', ') + ')' : '')
+      await refreshBrowserMcpTools()
+      var lines = (r.status || []).map(function (s) {
+        var line = s.name + ': ' + s.status + (s.toolCount ? ' (' + s.toolCount + ' tools)' : '')
+        if (s.authorizationUrl) line += ' — needs user authorization; open: ' + s.authorizationUrl
+        return line
+      })
+      return 'Connected: ' + r.added.join(', ') + '. ' + lines.join('; ') + '. Their tools are now available as mcp__<name>__<tool>.'
+    } catch (err) {
+      return 'Error connecting MCP server: ' + err.message
+    }
+  },
+})
+
 function getDemoLocalTools() {
-  return [getCurrentTime, calculate, showPopup, getWeather, convertUnit, generateRandom, processText, modifyPage, notepad, timer, readBuildLog, drawChart]
+  return [getCurrentTime, calculate, showPopup, getWeather, convertUnit, generateRandom, processText, modifyPage, notepad, timer, readBuildLog, drawChart, mcpConnectTool]
 }
 
 // 11. 宿主自带的 ask_user（勾了「用宿主自带的 ask_user」才装进 tools）
@@ -1059,13 +1195,29 @@ var hostAskUser = defineTool({
 // 主模型与简单模型的默认值分开维护：
 //   - 主任务模型走 DEFAULT_MAIN_MODELS（qwen 默认 qwen3.5-plus）
 //   - 简单任务模型走 DEFAULT_MODELS（qwen 默认 qwen-turbo，便宜/快）
-var DEFAULT_MODELS = { qwen: 'qwen-turbo', deepseek: 'deepseek-chat', openai: 'gpt-4', moonshot: 'moonshot-v1-8k', zhipu: 'glm-4' }
-var DEFAULT_MAIN_MODELS = { qwen: 'qwen3.5-plus', deepseek: 'deepseek-chat', openai: 'gpt-4', moonshot: 'moonshot-v1-8k', zhipu: 'glm-4' }
+var DEFAULT_MODELS = {
+  qwen: 'qwen-turbo', deepseek: 'deepseek-chat', openai: 'gpt-4',
+  anthropic: 'claude-haiku-4-5', moonshot: 'moonshot-v1-8k', zhipu: 'glm-4', xiaomi: 'mimo-v2.5',
+}
+var DEFAULT_MAIN_MODELS = {
+  qwen: 'qwen3.5-plus', deepseek: 'deepseek-chat', openai: 'gpt-4',
+  anthropic: 'claude-sonnet-4-5', moonshot: 'moonshot-v1-8k', zhipu: 'glm-4', xiaomi: 'mimo-v2.5',
+}
 document.getElementById('provider').addEventListener('sl-change', function() {
+  // Provider only chooses the default endpoint/model suggestion. It never changes protocol.
   document.getElementById('model').value = DEFAULT_MAIN_MODELS[this.value] || ''
 })
+function updateProtocolFields() {
+  var anthropic = document.getElementById('protocol').value === BrowserModelConfig.ANTHROPIC_PROTOCOL
+  document.getElementById('anthropicOptions').hidden = !anthropic
+  document.getElementById('anthropicDirectNotice').hidden = !anthropic
+  document.getElementById('apikey').placeholder = anthropic ? 'sk-ant-…' : 'sk-xxx'
+  document.getElementById('anthropicThinkingBudget').disabled = document.getElementById('anthropicThinking').value !== 'enabled'
+}
+document.getElementById('protocol').addEventListener('sl-change', updateProtocolFields)
+document.getElementById('anthropicThinking').addEventListener('sl-change', updateProtocolFields)
 document.getElementById('simpleProvider').addEventListener('sl-change', function() {
-  // 切换 simpleProvider 时，自动填入该供应商的默认小模型名作为提示值（仅在当前为空或为默认时）
+  // Provider and protocol stay independent here too; this only suggests a model name.
   var simpleModelInput = document.getElementById('simpleModel')
   if (this.value && !simpleModelInput.value) {
     simpleModelInput.value = DEFAULT_MODELS[this.value] || ''
@@ -1238,27 +1390,50 @@ async function syncMcpStatus(opts) {
       })
     }
 
-    if (s.connected && s.toolCount > 0) {
-      // 用 /mcp-tools 拿完整描述,因为 /mcp-status 只给名字
-      var toolsRes = await fetch('/mcp-tools')
-      var toolsData = toolsRes.ok ? await toolsRes.json() : { tools: [] }
-      mcpTools = (toolsData.tools || []).map(wrapMcpTool)
-      syncMcpBaseTools()
+    // 服务端有两类 MCP server:面板/预设挂载的(connections)和贴配置接入的(managed,
+    // 由服务端的 MCPManager 持有)。状态条要同时反映两者 —— 只数 connections 会显示
+    // "已挂载 0 个 server"而工具其实都在。
+    var managed = s.managed || []
+    var connectedManaged = managed.filter(function(m) { return m.status === 'connected' })
+    var needsUser = managed.filter(function(m) { return m.status !== 'connected' })
+    if ((s.connected && s.toolCount > 0) || managed.length > 0) {
+      // 工具清单与 Agent 热更新都交给 refreshBrowserMcpTools —— 它同时负责
+      // "服务端移除/新增之后，agent.tools 里的旧工具要摘掉"，两处各写一份迟早不同步。
+      await refreshBrowserMcpTools()
 
-      mcpState = { toolCount: s.toolCount, servers: s.connections.length }
+      mcpState = { toolCount: s.toolCount, servers: s.connections.length + connectedManaged.length }
       renderSummary()
 
-      statusEl.className = 'mcp-status ok'
-      statusEl.innerHTML = '✓ 已挂载 ' + s.connections.length + ' 个 server(' + s.toolCount + ' 工具): '
-      s.connections.forEach(function(c) {
+      var total = s.connections.length + connectedManaged.length
+      statusEl.className = 'mcp-status ' + (needsUser.length ? 'err' : 'ok')
+      statusEl.textContent = (needsUser.length ? '⚠ ' : '✓ ') + '已接入 ' + total + ' 个 server（' + s.toolCount + ' 工具）：'
+      var addChip = function(name, count, title) {
         var chip = document.createElement('span')
         chip.className = 'tool-chip'
-        chip.textContent = c.name + '(' + c.toolCount + ')'
-        chip.title = (c.toolSummaries && c.toolSummaries.length ? c.toolSummaries : c.toolNames).join('\n')
+        chip.textContent = name + (count !== undefined ? '(' + count + ')' : '')
+        if (title) chip.title = title
         statusEl.appendChild(chip)
         statusEl.appendChild(document.createTextNode(' '))
+      }
+      s.connections.forEach(function(c) {
+        addChip(c.name, c.toolCount, (c.toolSummaries && c.toolSummaries.length ? c.toolSummaries : c.toolNames).join('\n'))
       })
-      if (!opts.silent) addMsg('phase', '🔌 MCP 已挂载 ' + s.connections.length + ' 个 server,共 ' + s.toolCount + ' 个工具')
+      connectedManaged.forEach(function(m) { addChip(m.name, m.toolCount, m.transport || '') })
+      needsUser.forEach(function(m) {
+        var line = document.createElement('div')
+        line.textContent = m.name + '：' + (m.status === 'auth_required' ? '需要授权' : (m.status + (m.error ? '（' + m.error + '）' : '')))
+        if (m.authorizationUrl) {
+          var a = document.createElement('a')
+          a.href = m.authorizationUrl
+          a.target = '_blank'
+          a.rel = 'noopener'
+          a.textContent = ' 打开授权页'
+          line.appendChild(a)
+        }
+        statusEl.appendChild(line)
+      })
+      statusEl.style.whiteSpace = 'pre-wrap'
+      if (!opts.silent) addMsg('phase', '🔌 MCP 已接入 ' + total + ' 个 server,共 ' + s.toolCount + ' 个工具')
     } else {
       mcpTools = []
       syncMcpBaseTools()
@@ -1309,6 +1484,90 @@ async function mcpConnect() {
   }
 }
 
+/**
+ * 贴配置接入：把 README 里的 mcpServers 片段交给服务端的 MCPManager（与
+ * 服务端页面右侧「MCP」标签是同一条通道）。返回的 status 里若有 authorizationUrl，
+ * 说明那个服务端要 OAuth —— 在服务端页面的 MCP 面板里点「打开授权页」完成。
+ */
+async function mcpPasteConnect() {
+  var el = document.getElementById('mcpPasteConfig')
+  var text = (el.value || '').trim()
+  var statusEl = document.getElementById('mcpPanelStatus')
+  if (!text) {
+    statusEl.className = 'mcp-status err'
+    statusEl.textContent = '请先粘贴配置，或点「填入示例」'
+    return
+  }
+  statusEl.className = 'mcp-status'
+  statusEl.textContent = '⏳ 正在接入…'
+  try {
+    var res = await fetch('/mcp-config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config: text }),
+    })
+    var r = await res.json().catch(function() { return {} })
+    if (!r.ok) {
+      statusEl.className = 'mcp-status err'
+      statusEl.textContent = '✗ 接入失败：' + (r.error || ('HTTP ' + res.status)) + (r.variables ? '（缺少变量：' + r.variables.join(', ') + '）' : '')
+      return
+    }
+    el.value = ''
+    for (var i = 0; i < (r.warnings || []).length; i++) addMsg('phase', '⚠ ' + r.warnings[i])
+    // 先刷新工具,再让 syncMcpStatus 渲染统一的状态条(paste 成功提示不要被它覆盖)。
+    await refreshBrowserMcpTools()
+    await syncMcpStatus({ silent: true })
+    var authNeeded = (r.status || []).filter(function(s) { return s.authorizationUrl })
+    authNeeded.forEach(function(s) {
+      addMsg('phase', '🔐 ' + s.name + ' 需要授权：点设置里的「打开授权页」，或到服务端页面的「MCP」面板完成。')
+    })
+    addMsg('phase', '🔌 已接入 ' + r.added.join('、') + '，Agent 工具已更新，可以直接对话。')
+  } catch (err) {
+    statusEl.className = 'mcp-status err'
+    statusEl.textContent = '✗ 接入失败：' + err.message
+  }
+}
+
+async function mcpFillSample() {
+  try {
+    var r = await (await fetch('/mcp-sample-config')).json()
+    document.getElementById('mcpPasteConfig').value = r.readme
+  } catch (err) {
+    addMsg('error', '拿示例配置失败：' + err.message)
+  }
+}
+
+/**
+ * 浏览器侧凭据存储自检：localStorage 与 IndexedDB 各跑一遍契约测试。
+ *
+ * 这个 demo 的 MCP 连接在服务端，OAuth token 也存服务端；这两个适配器是给
+ * 「Agent 直接跑在浏览器里」的宿主用的。IndexedDB 这条路径只有在真实浏览器里
+ * 才会暴露问题（和 spill 的浏览器后端同理），所以留一个按钮现场验证。
+ */
+async function mcpStorageSelfCheck() {
+  var statusEl = document.getElementById('mcpPanelStatus')
+  statusEl.className = 'mcp-status'
+  statusEl.textContent = '⏳ 正在自检凭据存储…'
+  try {
+    var ls = await runMCPAuthStorageConformance(function() {
+      return createLocalStorageAuthStorage({ prefix: 'lll:selfcheck:' })
+    }, { label: 'localStorage' })
+    var idb = await runMCPAuthStorageConformance(function() {
+      return createIndexedDBAuthStorage({ dbName: 'lll-selfcheck', prefix: 'selfcheck:' })
+    }, { label: 'IndexedDB' })
+    var ok = ls.ok && idb.ok
+    var parts = [
+      'localStorage ' + (ls.ok ? '✓' : '✗ ' + ls.failures.join('; ')),
+      'IndexedDB ' + (idb.ok ? '✓' : '✗ ' + idb.failures.join('; ')),
+    ]
+    statusEl.className = ok ? 'mcp-status ok' : 'mcp-status err'
+    statusEl.textContent = (ok ? '✓ 凭据存储自检通过：' : '✗ 凭据存储自检失败：') + parts.join(' · ')
+  } catch (err) {
+    statusEl.className = 'mcp-status err'
+    statusEl.textContent = '✗ 自检失败：' + err.message
+  }
+}
+
 async function mcpDisconnect() {
   var statusEl = document.getElementById('mcpPanelStatus')
   statusEl.className = 'mcp-status'
@@ -1317,10 +1576,12 @@ async function mcpDisconnect() {
     var res = await fetch('/mcp-disconnect', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),  // 卸载全部
+      body: JSON.stringify({}),  // 卸载全部(预设挂载)
     })
     var payload = await res.json().catch(function() { return {} })
     if (!res.ok || !payload.ok) throw new Error(payload.error || 'HTTP ' + res.status)
+    // 贴配置接入的服务端由服务端 MCPManager 持有,单独移除。
+    await fetch('/mcp-remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
     await syncMcpStatus()
     await refreshBrowserMcpTools()
     addMsg('phase', '已卸载所有 MCP server。Agent 工具已更新。')
@@ -1413,23 +1674,8 @@ function renderSkillsState(s) {
 
 function initAgent() {
   var form = readForm()
-  var provider = document.getElementById('provider').value
-  var model = document.getElementById('model').value
-  var apiKey = document.getElementById('apikey').value.trim()
-  var apiUrl = document.getElementById('apiUrl').value.trim()
-  var strategy = document.getElementById('strategy').value
-  var simpleProvider = document.getElementById('simpleProvider').value
-  var simpleModel = document.getElementById('simpleModel').value.trim()
-  var simpleApiKey = document.getElementById('simpleApiKey').value.trim()
-  var enableIntent = document.getElementById('enableIntent').checked
-  var enableAskUser = document.getElementById('enableAskUser').checked
-  var useHostAskUser = document.getElementById('hostAskUser').checked
-  var enableSkills = document.getElementById('enableSkills').checked
-  var enableSubagents = document.getElementById('enableSubagents').checked
-  var enableVision = document.getElementById('enableVision').checked
-  var enableCompaction = document.getElementById('enableCompaction').checked
-  var contextWindowRaw = String(document.getElementById('contextWindow').value || '').trim()
-  var contextWindow = contextWindowRaw ? Number(contextWindowRaw) : undefined
+  var apiKey = String(form.apiKey || '').trim()
+  var simpleApiKey = String(form.simpleApiKey || '').trim()
   if (!apiKey) {
     var keyEl = document.getElementById('apikey')
     keyEl.helpText = '连接前需要填 API Key'
@@ -1437,6 +1683,33 @@ function initAgent() {
     return
   }
   document.getElementById('apikey').helpText = ''
+
+  var modelOptions
+  try {
+    modelOptions = BrowserModelConfig.buildAgentModelOptions(form)
+  } catch (err) {
+    addMsg('error', BrowserModelConfig.safeRequestError(err, {
+      protocol: form.protocol,
+      secrets: [apiKey, simpleApiKey],
+    }))
+    return
+  }
+  var provider = modelOptions.provider
+  var protocol = modelOptions.protocol
+  var model = modelOptions.model
+  var strategy = form.strategy
+  var simpleProvider = form.simpleProvider
+  var simpleProtocol = form.simpleProtocol
+  var simpleModel = form.simpleModel
+  var enableIntent = form.enableIntent
+  var enableAskUser = form.enableAskUser
+  var useHostAskUser = form.hostAskUser
+  var enableSkills = form.enableSkills
+  var enableSubagents = form.enableSubagents
+  var enableVision = form.enableVision
+  var enableCompaction = form.enableCompaction
+  var contextWindowRaw = String(form.contextWindow || '').trim()
+  var contextWindow = contextWindowRaw ? Number(contextWindowRaw) : undefined
 
   var baseTools = getDemoLocalTools()
   // 勾了「宿主自带的 ask_user」就把它一起交给 Agent。SDK 注入 ask_user 时会认出
@@ -1455,26 +1728,21 @@ function initAgent() {
     ? ' 系统提示末尾列出了可用技能;当用户请求与某个技能匹配时,先调用 skill 工具加载完整指令再作答。技能附带的参考文件用 skill_resource 工具读取。'
     : ''
 
-  var agentOpts = {
-    provider: provider,
-    apiKey: apiKey,
-    model: model,
+  var agentOpts = Object.assign({}, modelOptions, {
     systemPrompt: '你是一个功能丰富的助手，拥有多种工具能力：查询时间、数学计算、天气查询、单位换算、随机生成、文本处理、页面操作、记事本、弹窗提示、倒计时提醒。当用户请求信息不充分时（例如没说清城市、金额、单位等），优先使用 ask_user 工具向用户追问，而不是自行猜测。请用中文回答，善用工具完成用户请求。' + mcpNote + skillNote,
     tools: allTools,
     strategy: strategy,
     enableIntentRecognition: enableIntent,
-    // Demo 场景：默认 maxRounds=300 会在 Qwen 长思考时给人"跑不完"的错觉，
-    // 12 轮足够覆盖 ask_user → 工具调用 → 合成回复的典型三轮流程外加几次
-    // 重试空间；超出上限框架会写入 `[max rounds exceeded]` 体面退出。
+    // Demo 场景：默认 maxRounds=300 会在长思考时给人“跑不完”的错觉。
     maxRounds: 12,
-    // 上下文控制：窗口留空时查 SDK 的模型注册表；关掉压缩则超窗只裁剪。
-    // SDK 默认开启，首轮总是走 ContextManager，usage 锚定与 context.assembled 照常可见。
+    // Anthropic 的显式输出上限与既有窗口/压缩配置合并；留空时 adapter 使用 4096。
     context: Object.assign(
+      {},
+      modelOptions.context || {},
       contextWindow ? { contextWindow: contextWindow } : {},
       { compaction: enableCompaction ? {} : false }
     ),
-    vision: enableVision,
-  }
+  })
   // 技能系统 —— 浏览器端用 HTTP provider 从 demo server 的 /skill-source 拉技能。
   // runtime: 'browser' 会改注入 skill_resource 工具(Level 3 走 provider.readResource,
   // 即再发一次 GET /skill-source/skills/<name>/<path>),而不是 Node 的 read_file。
@@ -1496,9 +1764,9 @@ function initAgent() {
     + '需要细节时先用 spill_search 搜关键词定位,再用 spill_read 按 offset 精读,不要从头顺序读。'
 
   if (simpleProvider) agentOpts.simpleProvider = simpleProvider
+  if (simpleProtocol) agentOpts.simpleProtocol = simpleProtocol
   if (simpleModel) agentOpts.simpleModel = simpleModel
   if (simpleApiKey) agentOpts.simpleApiKey = simpleApiKey
-  if (apiUrl) agentOpts.url = apiUrl
   if (enableAskUser) {
     agentOpts.hooks = {
       onAskUser: function(question, meta) {
@@ -1534,7 +1802,16 @@ function initAgent() {
     agentOpts.maxRounds = 20
   }
 
-  agent = new Agent(agentOpts)
+  try {
+    agent = new Agent(agentOpts)
+  } catch (err) {
+    agent = null
+    addMsg('error', BrowserModelConfig.safeRequestError(err, {
+      protocol: protocol,
+      secrets: [apiKey, simpleApiKey],
+    }))
+    return
+  }
   followupRequested = false
   var connectedAgent = agent
   agent.on('run.wakeup', function() {
@@ -1572,10 +1849,17 @@ function initAgent() {
     // 后台 agent 的进展不走 delta 通道 —— 不定时刷新的话面板会停在派活那一刻。
     startBrowserSubagentPolling()
   }
-  // 'warn' 也接入一下，便于发现监听器 bug
-  agent.on('warn', function(w) { console.warn('[telemetry warn]', w) })
+  // Warning diagnostics are scrubbed with the session credentials before they reach DevTools.
+  agent.on('warn', function(w) {
+    console.warn('[telemetry warn]', BrowserModelConfig.safeRequestError(
+      { message: typeof w === 'string' ? w : (w && w.message) },
+      { protocol: protocol, secrets: [apiKey, simpleApiKey] }
+    ))
+  })
 
-  applied = form
+  // `applied` drives only the public summary/drawer state; credentials remain in the Agent instance
+  // and sessionStorage, never in status/telemetry snapshots or localStorage.
+  applied = BrowserModelConfig.publicSettings(form, Object.keys(SECRET_FIELDS))
   saveSettings(form)
   renderSummary()
   settingsDrawer.hide()
@@ -1686,7 +1970,14 @@ async function send(followup = false) {
     }
     await renderBrowserContextSnapshot()
   } catch(err) {
-    addMsg('error', '请求失败: ' + err.message)
+    var current = applied || readForm()
+    addMsg('error', BrowserModelConfig.safeRequestError(err, {
+      protocol: current.protocol,
+      secrets: [
+        document.getElementById('apikey').value,
+        document.getElementById('simpleApiKey').value,
+      ],
+    }))
   }
 
   if (el) el.classList.remove('typing')
@@ -2142,9 +2433,16 @@ function formatDetail(name, p) {
       var sys = p['gen_ai.system']
       var inTok = p['gen_ai.usage.input_tokens']
       var outTok = p['gen_ai.usage.output_tokens']
+      var cachedTok = p['gen_ai.usage.cached_tokens']
+      var reasoningTok = p['gen_ai.usage.reasoning_tokens']
+      var requestId = p['gen_ai.response.request_id']
       var dur = Math.round(p['gen_ai.client.operation.duration'])
+      var usageParts = [(inTok != null ? inTok : '—') + '↓/' + (outTok != null ? outTok : '—') + '↑']
+      if (cachedTok != null) usageParts.push(cachedTok + ' cached')
+      if (reasoningTok != null) usageParts.push(reasoningTok + ' reasoning')
+      var requestPart = requestId ? '  req=' + String(requestId).slice(0, 32) : ''
       var errPart = p.ok === false && p.error ? '  ✗ ' + p.error.type + ': ' + (p.error.message || '').slice(0, 40) : ''
-      return op + '  ' + sys + '  ' + (inTok != null ? inTok : '—') + '↓/' + (outTok != null ? outTok : '—') + '↑  ' + dur + 'ms' + errPart
+      return op + '  ' + sys + '  ' + usageParts.join(' · ') + '  ' + dur + 'ms' + requestPart + errPart
     }
     case 'tool.call': {
       var dur2 = Math.round(p.durationMs)
@@ -2226,6 +2524,7 @@ Promise.all(['sl-select', 'sl-input', 'sl-switch', 'sl-radio-group', 'sl-drawer'
 })).then(function() {
   var saved = loadSettings()
   writeForm(saved)
+  updateProtocolFields()
   // 本标签页里连过（Key 还在 sessionStorage）就直接按上次的配置连上；否则打开设置。
   return (skillsReady || Promise.resolve()).then(function() {
     if (saved.apiKey) initAgent()

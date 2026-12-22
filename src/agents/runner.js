@@ -329,14 +329,17 @@ export class SubagentRunner {
     const type = getAgentType(handle.type)
     const parent = this.parent
 
-    // 显式数组这一支是 floor 生效的地方：`type.tools` 只列出*任务*工具，
-    // `FLOOR_TOOLS` 里的基础设施工具即使没被点名也留在继承结果里（前提是
-    // parent 真的有——floor 是与 parent.tools 的交集，凭空造不出一个 parent
-    // 没提供的工具，比如 parent 没接 `hooks.onAskUser` 时 `ask_user` 压根
-    // 不在 parent.tools 里，这里也就不会替它生造一个）。
+    // 显式数组这一支是 floor 与 spawn capability 生效的地方：`type.tools` 只列出
+    // *任务*工具，`FLOOR_TOOLS` 里的基础设施工具即使没被点名也留在继承结果里；
+    // `canSpawn: true` 同样独立授予 `agent`，不要求宿主把框架能力重复写进任务工具
+    // 白名单。两者都与 parent.tools 取交集，绝不凭空造出 parent 没有的工具（比如
+    // parent 没接 `hooks.onAskUser` 时 `ask_user` 压根不在 parent.tools 里，这里也
+    // 不会替它生造一个）。
     const inherited = type.tools === '*'
       ? parent.tools
-      : parent.tools.filter(t => type.tools.includes(t.name) || FLOOR_TOOLS.has(t.name))
+      : parent.tools.filter(t => type.tools.includes(t.name)
+        || FLOOR_TOOLS.has(t.name)
+        || (type.canSpawn && SPAWN_TOOLS.has(t.name)))
     // 两道剔除，把关的东西不同：图工具无条件掉（它们操作的是父 agent 那一个图容器），
     // `agent` 由 `canSpawn` 决定。
     const orchestrationFree = inherited.filter(t => !GRAPH_TOOLS.has(t.name))
@@ -369,8 +372,18 @@ export class SubagentRunner {
       knowledgeBase: parent.knowledgeBase,
       ...SubagentRunner.inheritContextOptions(parent, handle.model.model),
       validateStreamCompletion: parent.validateStreamCompletion,
+      // ProtocolTarget 已在 alias 解析时按 endpoint/model/key 规则确定。Agent 仍通过
+      // 公开 protocol/options 入口重建自己的冻结 target；runner 不解释 adapter 私有配置。
+      ...(handle.model.protocolTarget
+        ? {
+            protocol: handle.model.protocolTarget.protocol,
+            protocolOptions: handle.model.protocolTarget.protocolOptions,
+          }
+        : {}),
       // 视觉能力跟着解析出的模型走（别名表里的 vision）；图片上限沿用父级。
       vision: handle.model.vision === true,
+      // 思考强度同理：同模型同端点继承父级，别名可显式声明（解析见 models.js）。
+      ...(handle.model.reasoningEffort !== undefined ? { reasoningEffort: handle.model.reasoningEffort } : {}),
       imageLimits: parent.imageLimits,
       maxImageBytes: parent.maxImageBytes,
       hooks: this._childHooks(handle),

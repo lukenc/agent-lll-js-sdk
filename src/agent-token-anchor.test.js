@@ -33,6 +33,30 @@ function stubTurns(turns) {
   }
 }
 
+function stubAnthropicTurns(turns) {
+  let i = 0
+  globalThis.fetch = async () => {
+    const t = turns[Math.min(i++, turns.length - 1)]
+    const body = {
+      id: t.id ?? `msg_anchor_${i}`,
+      type: 'message',
+      role: 'assistant',
+      model: t.model ?? 'claude-anchor-response',
+      content: [{ type: 'text', text: t.content ?? 'ok' }],
+      stop_reason: t.stopReason ?? 'end_turn',
+      stop_sequence: null,
+      ...(t.usage !== undefined ? { usage: t.usage } : {}),
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'request-id': t.requestId ?? `req_anchor_${i}` }),
+      async json() { return body },
+      async text() { return JSON.stringify(body) },
+    }
+  }
+}
+
 function buildAgent(opts = {}) {
   return new Agent({
     provider: 'openai', apiKey: 'sk-test', model: 'gpt-4o-mini',
@@ -57,6 +81,55 @@ describe('锚点采集', () => {
     assert.ok(typeof a.fingerprint === 'string' && a.fingerprint.length > 0)
     assert.ok(Number.isFinite(a.estimatedAtAnchor))
     assert.ok(Number.isFinite(a.historyTokens))
+  })
+
+  test('Anthropic 无外部监听器时仍累积 metrics，并只用 normalized input + output 锚定', async () => {
+    stubAnthropicTurns([{
+      model: 'claude-anchor-response-v2',
+      requestId: 'req_anchor_metrics',
+      usage: {
+        input_tokens: 4000,
+        cache_creation_input_tokens: 1000,
+        cache_read_input_tokens: 500,
+        output_tokens: 100,
+      },
+    }])
+    const agent = buildAgent({
+      provider: 'anthropic',
+      protocol: 'anthropic-messages',
+      model: 'claude-anchor-request',
+      systemPrompt: 'sys',
+    })
+
+    assert.equal(await agent.chat('hi'), 'ok')
+
+    const anchor = agent.getTokenAnchor()
+    assert.equal(anchor.totalTokens, 5600)
+    assert.notEqual(anchor.totalTokens, 6100, 'cached tokens must not be added twice')
+
+    const run = agent.getLastRunMetrics()
+    assert.equal(run.totalLlmCalls, 1)
+    assert.deepEqual(run.usage, {
+      input_tokens: 5500,
+      output_tokens: 100,
+      cached_tokens: 500,
+      reasoning_tokens: null,
+    })
+    assert.equal(run.llmCalls[0]['gen_ai.system'], 'anthropic')
+    assert.equal(run.llmCalls[0]['gen_ai.request.model'], 'claude-anchor-request')
+    assert.equal(run.llmCalls[0]['gen_ai.response.model'], 'claude-anchor-response-v2')
+    assert.deepEqual(run.llmCalls[0]['gen_ai.response.finish_reasons'], ['stop'])
+    assert.equal(run.llmCalls[0]['gen_ai.response.request_id'], 'req_anchor_metrics')
+
+    const session = agent.getSessionMetrics()
+    assert.equal(session.totalRuns, 1)
+    assert.equal(session.totalLlmCalls, 1)
+    assert.deepEqual(session.usage, {
+      input_tokens: 5500,
+      output_tokens: 100,
+      cached_tokens: 500,
+      reasoning_tokens: 0,
+    })
   })
 
   test('供应商不返回 usage 时不产生锚点，也不报错', async () => {

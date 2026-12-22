@@ -3,14 +3,17 @@
  * 避免半包状态。旧目录先删除再替换,确保覆盖干净。
  */
 
-import { mkdir, writeFile, rm, rename } from 'node:fs/promises'
-import { join, dirname, sep } from 'node:path'
-import { homedir } from 'node:os'
 import { SkillMaterializeError } from './errors.js'
 import { NAME_RE } from './model.js'
 
 export function defaultCacheDir() {
-  return join(homedir(), '.lll-agent', 'skills-cache')
+  const env = process.env ?? {}
+  const home = env.HOME
+    ?? env.USERPROFILE
+    ?? (env.HOMEDRIVE && env.HOMEPATH ? `${env.HOMEDRIVE}${env.HOMEPATH}` : undefined)
+    ?? process.cwd()
+  const separator = process.platform === 'win32' ? '\\' : '/'
+  return `${String(home).replace(/[\\/]+$/, '')}${separator}.lll-agent${separator}skills-cache`
 }
 
 /**
@@ -23,6 +26,12 @@ export async function materializeBundle(name, bundle, { cacheDir }) {
   if (!NAME_RE.test(name)) {
     throw new SkillMaterializeError(`invalid skill name "${name}"`, { skillName: String(name) })
   }
+  const [fs, path] = await Promise.all([
+    import('node:fs/promises'),
+    import('node:path'),
+  ])
+  const { mkdir, writeFile, rm, rename } = fs
+  const { join, dirname, sep } = path
   const baseDir = join(cacheDir, name)
   const tmpDir = join(cacheDir, `.tmp-${name}-${process.pid}-${Math.random().toString(36).slice(2, 10)}`)
   const files = Array.isArray(bundle?.files) ? bundle.files : []

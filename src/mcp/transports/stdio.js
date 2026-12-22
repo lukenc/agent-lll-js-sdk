@@ -16,7 +16,7 @@
  *
  * ## 公开符号
  *
- * - `stdioFactory(options)` —— 返回 `MCP_Transport` 对象({ send, onMessage,
+ * - `stdioFactory(options)` —— 异步返回 `MCP_Transport` 对象({ send, onMessage,
  *   onError, onClose, close }).
  * - `createLineBuffer({ onLine })` —— 内部行帧缓冲工厂,供属性测试(task 11.4)
  *   直接消费以避免重复实现。对外保持独立导出,纯函数可安全在不同测试场景复用。
@@ -24,7 +24,6 @@
  * @see Requirements 1.2, 2.4, 2.5, 2.6, 7.4
  */
 
-import { spawn } from 'node:child_process'
 import { codec } from '../codec.js'
 import { _setBuiltinTransport } from './index.js'
 
@@ -96,19 +95,19 @@ export function createLineBuffer(handlers) {
  *   - `onMessage(cb)` / `onError(cb)` / `onClose(cb)`:生命周期内最多注册一次.
  *     若 `onClose` 在子进程已退出之后才注册,回调会在下一 microtask 用
  *     缓存的 reason 调用一次.
- *   - `close()`:幂等;首次调用时 `stdin.end()` 触发 server 优雅退出,若 50ms 后
- *     仍存活再发 SIGTERM,随后等待 'exit' / 'error' 事件 resolve.
+ *   - `close()`:幂等;`stdin.end()` → 等 `closeGraceMs`(默认 2s)→ SIGTERM →
+ *     等 `killGraceMs`(默认 2s)→ SIGKILL;子进程退出即 resolve,最坏情况下也会返回.
  *
  * @param {object} options
- * @returns {{
+ * @returns {Promise<{
  *   send: (msg: object) => Promise<void>,
  *   onMessage: (cb: (msg: object) => void) => void,
  *   onError: (cb: (err: { kind: string, cause?: unknown }) => void) => void,
  *   onClose: (cb: (reason?: { code?: number|null, signal?: string|null, cause?: unknown }) => void) => void,
  *   close: () => Promise<void>,
- * }}
+ * }>}
  */
-export function stdioFactory(options) {
+export async function stdioFactory(options) {
   if (!options || typeof options !== 'object') {
     throw new TypeError('stdioFactory: options must be an object')
   }
@@ -116,12 +115,22 @@ export function stdioFactory(options) {
     throw new TypeError('stdioFactory: options.command must be a non-empty string')
   }
 
-  // 只有显式传入 env / cwd 才覆盖 spawn 默认值(默认值 = 继承父进程).
-  const spawnOptions = { stdio: ['pipe', 'pipe', 'pipe'] }
-  if (options.env !== undefined) spawnOptions.env = options.env
+  // Keep Node-only process APIs behind a dynamic import so the browser IIFE can include
+  // the stdio feature without installing a static `node:child_process` loader.
+  const { spawn } = await import('node:child_process')
+
+  // env 是**合并**而不是替换:`mcpServers` 配置里的 `env` 只写新增变量(token 之类),
+  // 若整体替换,PATH 跟着没了,`npx` / `node` 直接 ENOENT。见 buildChildEnv。
+  const spawnOptions = {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: buildChildEnv({ env: options.env, inheritEnv: options.inheritEnv }),
+  }
   if (options.cwd !== undefined) spawnOptions.cwd = options.cwd
 
-  const child = spawn(options.command, options.args ?? [], spawnOptions)
+  const { command, args } = resolveSpawnCommand(options.command, options.args ?? [], spawnOptions)
+  const child = spawn(command, args, spawnOptions)
+  const closeGraceMs = positiveOr(options.closeGraceMs, 2000)
+  const killGraceMs = positiveOr(options.killGraceMs, 2000)
 
   /** @type {null | ((msg: object) => void)} */
   let onMessageCb = null
@@ -277,40 +286,146 @@ export function stdioFactory(options) {
   function close() {
     if (closePromise) return closePromise
     closePromise = new Promise((resolve) => {
-      // 已经退出 —— 立即 resolve.
       if (closed) {
         resolve()
         return
       }
 
-      const finish = () => resolve()
+      // 规范建议的关停顺序:关 stdin → 等它自己退出 → SIGTERM → 再等 → SIGKILL。
+      // 只发 SIGTERM 不升级的话,忽略 SIGTERM 的服务端会让 close() 永远不返回。
+      const timers = []
+      const finish = () => {
+        for (const t of timers) clearTimeout(t)
+        resolve()
+      }
       child.once('exit', finish)
       child.once('error', finish)
 
-      // Step 1: 优雅告知 server —— 关闭 stdin.
       try {
         if (child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) {
           child.stdin.end()
         }
       } catch (_err) {
-        // 已经处于异常状态, exit / error 会接管
+        // stdin 已坏:直接走信号升级。
       }
 
-      // Step 2: 兜底 50ms 后如仍存活则 SIGTERM.
-      setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null && !child.killed) {
-          try {
-            child.kill()
-          } catch (_err) {
-            // 进程状态由 exit / error 事件最终体现
-          }
-        }
-      }, 50).unref?.()
+      const alive = () => child.exitCode === null && child.signalCode === null
+      timers.push(setTimeout(() => {
+        if (!alive()) return
+        try { child.kill('SIGTERM') } catch (_err) { /* 已退出 */ }
+        timers.push(setTimeout(() => {
+          if (!alive()) return
+          try { child.kill('SIGKILL') } catch (_err) { /* 已退出 */ }
+          // SIGKILL 之后仍收不到 exit(僵尸 / 平台差异)也不再无限等。
+          timers.push(setTimeout(finish, 1000))
+        }, killGraceMs))
+      }, closeGraceMs))
     })
     return closePromise
   }
 
   return { send, onMessage, onError, onClose, close }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 子进程环境与命令解析
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** POSIX 下 `inheritEnv: false` 时保留的变量(官方 SDK 的默认集,另加临时目录与语言)。 */
+const DEFAULT_ENV_POSIX = ['HOME', 'LOGNAME', 'PATH', 'SHELL', 'TERM', 'USER', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE']
+/** Windows 下同上。 */
+const DEFAULT_ENV_WINDOWS = [
+  'APPDATA', 'HOMEDRIVE', 'HOMEPATH', 'LOCALAPPDATA', 'PATH', 'PATHEXT', 'PROCESSOR_ARCHITECTURE',
+  'SYSTEMDRIVE', 'SYSTEMROOT', 'TEMP', 'TMP', 'USERNAME', 'USERPROFILE', 'PROGRAMFILES', 'COMSPEC',
+]
+/** 网络相关:`npx` 拉包要走代理 / 自定义 CA 的环境里缺了它们就装不上服务端。 */
+const DEFAULT_ENV_NETWORK = [
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS',
+]
+
+/**
+ * `inheritEnv: false` 时子进程拿到的最小环境:足以找到解释器、拉包,但不带父进程里的
+ * API key 之类的变量(第三方 MCP server 不该默认看到它们)。
+ *
+ * @returns {Record<string, string>}
+ */
+export function getDefaultEnvironment() {
+  const names = [
+    ...(process.platform === 'win32' ? DEFAULT_ENV_WINDOWS : DEFAULT_ENV_POSIX),
+    ...DEFAULT_ENV_NETWORK,
+  ]
+  const out = {}
+  for (const name of names) {
+    const value = process.env[name]
+    // 以 "()" 开头的是 bash 导出的函数体,传下去有 shellshock 类风险。
+    if (typeof value === 'string' && !value.startsWith('()')) out[name] = value
+  }
+  return out
+}
+
+/**
+ * 计算子进程环境。
+ *
+ * - `inheritEnv !== false`(默认):继承整个父进程环境,再叠加 `env`。与改动前不传 `env`
+ *   时的行为一致,也是多数 IDE / CLI 宿主的做法。
+ * - `inheritEnv === false`:只从 `getDefaultEnvironment()` 起步,再叠加 `env`(官方 SDK 的做法)。
+ * - `env` 里值为 `null` / `undefined` 的键表示**删掉**该变量;其余值转成字符串。
+ *
+ * @param {{ env?: Record<string, unknown>, inheritEnv?: boolean }} opts
+ * @returns {Record<string, string>}
+ */
+export function buildChildEnv({ env, inheritEnv } = {}) {
+  const base = inheritEnv === false ? getDefaultEnvironment() : { ...process.env }
+  if (env && typeof env === 'object') {
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined || value === null) delete base[key]
+      else base[key] = String(value)
+    }
+  }
+  return base
+}
+
+/**
+ * Windows 上 `npx` / `uvx` 等是 `.cmd` 包装脚本,Node 18.20+ 不允许不经 shell 直接 spawn
+ * `.cmd`;这里照 cross-spawn 的做法改由 `cmd.exe /d /s /c "..."` 执行并自行转义参数。
+ * 其他平台原样返回。
+ *
+ * @param {string} command
+ * @param {string[]} args
+ * @param {object} spawnOptions  会被就地补上 `windowsVerbatimArguments`
+ * @param {string} [platform]
+ * @returns {{ command: string, args: string[] }}
+ */
+export function resolveSpawnCommand(command, args, spawnOptions, platform = process.platform) {
+  const list = Array.isArray(args) ? args.map(String) : []
+  if (platform !== 'win32' || /\.(exe|com)$/i.test(command)) {
+    return { command, args: list }
+  }
+  const line = [escapeWindowsCommand(command), ...list.map(escapeWindowsArgument)].join(' ')
+  spawnOptions.windowsVerbatimArguments = true
+  return {
+    command: spawnOptions.env?.COMSPEC || spawnOptions.env?.ComSpec || 'cmd.exe',
+    args: ['/d', '/s', '/c', `"${line}"`],
+  }
+}
+
+const WINDOWS_META = /([()\][%!^"`<>&|;, *?])/g
+
+function escapeWindowsCommand(cmd) {
+  return String(cmd).replace(WINDOWS_META, '^$1')
+}
+
+function escapeWindowsArgument(arg) {
+  let out = String(arg)
+  // MSVCRT 规则:引号前的反斜杠加倍再转义引号;结尾的反斜杠也要加倍(后面要包一层引号)。
+  out = out.replace(/(\\*)"/g, '$1$1\\"')
+  out = out.replace(/(\\*)$/, '$1$1')
+  out = `"${out}"`
+  return out.replace(WINDOWS_META, '^$1')
+}
+
+function positiveOr(value, fallback) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback
 }
 
 // 自注册到内置 transport 注册表. 必须在模块加载时同步完成,以便

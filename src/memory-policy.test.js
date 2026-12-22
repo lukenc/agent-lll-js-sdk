@@ -1,7 +1,10 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  adjustCutPointForRetentionBindings,
   adjustCutPointForToolPairs,
+  collectProviderRetentionBindings,
+  sliceWithRetentionBindings,
   sliceWithoutOrphanTools,
   projectSummaryForWire,
   SlidingWindowPolicy,
@@ -9,6 +12,8 @@ import {
   SummaryPolicy,
   estimateMessageTokens,
 } from './memory-policy.js'
+import { createProviderState } from './model-io/provider-state.js'
+import { LlmProtocolAdaptationError } from './protocols/errors.js'
 
 function toolGroup() {
   return [
@@ -19,6 +24,35 @@ function toolGroup() {
     },
     { role: 'tool', tool_call_id: 'c1', name: 'f', content: 'result' },
   ]
+}
+
+const FIXTURE_PROTOCOL = 'retention-fixture'
+const RETENTION_SECRET = 'opaque-provider-retention-secret'
+
+function boundState(binding) {
+  return createProviderState({
+    protocol: FIXTURE_PROTOCOL,
+    replay: { binding, secret: RETENTION_SECRET },
+  })
+}
+
+function retentionResolver(calls = []) {
+  return protocol => {
+    calls.push(['resolve', protocol])
+    assert.equal(protocol, FIXTURE_PROTOCOL)
+    return {
+      protocol,
+      retention: {
+        describeBindings({ providerState, messageIndex }) {
+          calls.push(['describe', messageIndex])
+          return [{
+            ...providerState.replay.binding,
+            start: providerState.replay.binding.start ?? messageIndex,
+          }]
+        },
+      },
+    }
+  }
 }
 
 describe('memory-policy helpers', () => {
@@ -100,5 +134,146 @@ describe('memory-policy helpers', () => {
     assert.equal(estimateMessageTokens({ role: 'user', content: '12345' }), 10)
     // 校准锚点：4 字符文本消息 = 9 tokens
     assert.equal(estimateMessageTokens({ role: 'user', content: 'abcd' }), 9)
+  })
+})
+
+// Validates: Requirements 8.12, 8.13, 8.15, 20.7
+describe('generic provider retention bindings', () => {
+  it('routes opaque ProviderState through adapter hooks and removes an assistant/tool group whole', () => {
+    const calls = []
+    const state = boundState({ end: 3, atomic: true, requiresPrefix: true })
+    const entries = [
+      { role: 'user', content: 'prefix' },
+      { ...toolGroup()[0], provider_state: state },
+      toolGroup()[1],
+      { role: 'user', content: 'safe suffix' },
+    ]
+    const resolveAdapter = retentionResolver(calls)
+
+    const bindings = collectProviderRetentionBindings(entries, { resolveAdapter })
+    assert.deepEqual(bindings, [{
+      start: 1,
+      end: 3,
+      atomic: true,
+      requiresPrefix: true,
+      protocol: FIXTURE_PROTOCOL,
+    }])
+    assert.deepEqual(calls, [
+      ['resolve', FIXTURE_PROTOCOL],
+      ['describe', 1],
+    ])
+
+    // The original cut lands on the tool result. Tool pairing first pulls it
+    // back to the assistant; the prefix binding then advances past the whole
+    // assistant/tool turn instead of leaving an invalid replay suffix.
+    const retained = sliceWithRetentionBindings(entries, 2, {
+      resolveAdapter,
+      withinBudget: suffix => suffix.length <= 1,
+    })
+    assert.deepEqual(retained, [{ role: 'user', content: 'safe suffix' }])
+    assert.equal(JSON.stringify(bindings).includes(RETENTION_SECRET), false)
+  })
+
+  it('preserves the complete prefix when dropping the bound turn would violate the one-message floor', () => {
+    const state = boundState({ end: 3, atomic: true, requiresPrefix: true })
+    const entries = [
+      { role: 'user', content: 'prefix' },
+      { ...toolGroup()[0], provider_state: state },
+      toolGroup()[1],
+    ]
+
+    assert.equal(adjustCutPointForRetentionBindings(entries, 2, {
+      resolveAdapter: retentionResolver(),
+      withinBudget: () => true,
+    }), 0)
+    assert.deepEqual(
+      sliceWithRetentionBindings(entries, 2, {
+        resolveAdapter: retentionResolver(),
+        withinBudget: () => true,
+      }).map(entry => entry.role),
+      ['user', 'assistant', 'tool'],
+    )
+  })
+
+  it('applies atomic ranges without a prefix requirement', () => {
+    const state = boundState({
+      start: 1,
+      end: 3,
+      atomic: true,
+      requiresPrefix: false,
+    })
+    const entries = [
+      { role: 'user', content: 'old prefix' },
+      { role: 'assistant', content: 'bound start', provider_state: state },
+      { role: 'user', content: 'bound continuation' },
+      { role: 'user', content: 'unbound suffix' },
+    ]
+
+    assert.equal(adjustCutPointForRetentionBindings(entries, 2, {
+      resolveAdapter: retentionResolver(),
+      withinBudget: suffix => suffix.length <= 1,
+    }), 3)
+  })
+
+  it('keeps the historical one-message over-budget floor after removing a bound prefix', () => {
+    const state = boundState({ end: 2, atomic: true, requiresPrefix: true })
+    const entries = [
+      { role: 'user', content: 'prefix' },
+      { role: 'assistant', content: 'bound', provider_state: state },
+      { role: 'user', content: 'latest and oversized' },
+    ]
+
+    const retained = sliceWithRetentionBindings(entries, 1, {
+      resolveAdapter: retentionResolver(),
+      withinBudget: () => false,
+    })
+    assert.deepEqual(retained, [{ role: 'user', content: 'latest and oversized' }])
+  })
+
+  it('throws a sanitized pre-dispatch conflict when budget and integrity have no valid cut', () => {
+    const state = boundState({ end: 3, atomic: true, requiresPrefix: true })
+    const entries = [
+      { role: 'user', content: 'prefix' },
+      { ...toolGroup()[0], provider_state: state },
+      toolGroup()[1],
+    ]
+
+    assert.throws(
+      () => sliceWithRetentionBindings(entries, 2, {
+        resolveAdapter: retentionResolver(),
+        withinBudget: () => false,
+      }),
+      error => {
+        assert.equal(error instanceof LlmProtocolAdaptationError, true)
+        assert.equal(error.protocol, FIXTURE_PROTOCOL)
+        assert.equal(error.code, 'provider_retention_conflict')
+        assert.equal(error.contentType, 'provider-replay-retention')
+        assert.match(error.message, /token budget.*provider replay prefix integrity/i)
+        assert.equal(error.message.includes(RETENTION_SECRET), false)
+        assert.equal(JSON.stringify(error).includes(RETENTION_SECRET), false)
+        return true
+      },
+    )
+  })
+
+  it('preserves the OpenAI/no-ProviderState fast path without adapter or budget calls', () => {
+    const entries = [{ role: 'user', content: 'prefix' }, ...toolGroup()]
+    let resolverCalls = 0
+    let budgetCalls = 0
+
+    const retained = sliceWithRetentionBindings(entries, 2, {
+      resolveAdapter() {
+        resolverCalls++
+        throw new Error('must not resolve without ProviderState')
+      },
+      withinBudget() {
+        budgetCalls++
+        throw new Error('must not add constraints without provider bindings')
+      },
+    })
+
+    assert.deepEqual(retained.map(entry => entry.role), ['assistant', 'tool'])
+    assert.equal(resolverCalls, 0)
+    assert.equal(budgetCalls, 0)
   })
 })

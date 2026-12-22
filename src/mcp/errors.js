@@ -117,3 +117,60 @@ export class MCPProtocolError extends Error {
     if (fields.detail !== undefined) this.detail = fields.detail
   }
 }
+
+/**
+ * 服务端要求授权(HTTP 401,或 403 `insufficient_scope` 需要追加授权),且自动续期 / 刷新
+ * 已经走不通,必须由用户在浏览器里完成一次授权。
+ *
+ * 字段全部是白名单标量:`serverUrl` 去掉了 query(有的服务端把 key 放在 query 里),
+ * `authorizationUrl` 是要交给用户打开的授权页地址(只含 client_id / state / PKCE challenge,
+ * 不含任何密钥),`reason` 为 `'unauthorized' | 'insufficient_scope'`,`scope` 是本次申请的权限。
+ * message 里不放 URL,避免日志里散落 state。
+ */
+export class MCPAuthRequiredError extends Error {
+  constructor(fields = {}) {
+    const reason = fields.reason === 'insufficient_scope' || fields.reason === 'redirect_url_missing'
+      ? fields.reason
+      : 'unauthorized'
+    super(
+      reason === 'insufficient_scope'
+        ? 'MCP server requires additional authorization (insufficient scope)'
+        : reason === 'redirect_url_missing'
+          ? 'MCP server requires authorization, but no OAuth redirect URL is configured (set oauth.redirectUrl or oauth.loopback)'
+          : 'MCP server requires authorization',
+    )
+    this.name = 'MCPAuthRequiredError'
+    this.reason = reason
+    if (typeof fields.serverUrl === 'string') this.serverUrl = stripQuery(fields.serverUrl)
+    if (typeof fields.authorizationUrl === 'string') this.authorizationUrl = fields.authorizationUrl
+    if (typeof fields.scope === 'string') this.scope = fields.scope
+  }
+}
+
+/**
+ * MCP 配置(`mcpServers` JSON / README 片段)不合法。
+ *
+ * 只记**位置**不记**值**:`serverName`、`field`、`reason`,以及缺失变量的**名字**
+ * `variables` —— 环境变量值往往就是 token,绝不能进 message。
+ */
+export class MCPConfigError extends Error {
+  constructor(message, fields = {}) {
+    super(message)
+    this.name = 'MCPConfigError'
+    if (typeof fields.serverName === 'string') this.serverName = fields.serverName
+    if (typeof fields.field === 'string') this.field = fields.field
+    if (typeof fields.reason === 'string') this.reason = fields.reason
+    if (Array.isArray(fields.variables)) this.variables = fields.variables.filter((v) => typeof v === 'string')
+  }
+}
+
+function stripQuery(url) {
+  try {
+    const u = new URL(url)
+    u.search = ''
+    u.hash = ''
+    return u.toString()
+  } catch {
+    return String(url).split(/[?#]/)[0]
+  }
+}

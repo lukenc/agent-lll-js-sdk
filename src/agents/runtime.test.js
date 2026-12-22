@@ -3,6 +3,8 @@ import assert from 'node:assert'
 import { RuntimeHistory } from '../runtime-history.js'
 import { createSubagentRuntime } from './runtime.js'
 import { registerAgentType, resetAgentTypes } from './types.js'
+import { resolveProtocolAdapter } from '../protocols/index.js'
+import { createMainProtocolTarget } from '../protocols/target.js'
 
 /**
  * Followup regression: `Agent_Type.maxAttempts` 曾经不可达 ——
@@ -16,10 +18,16 @@ import { registerAgentType, resetAgentTypes } from './types.js'
 
 function fakeParent() {
   const memory = { runtimeHistory: new RuntimeHistory(), add() {} }
+  const mainTarget = createMainProtocolTarget({
+    protocol: 'anthropic-messages',
+    protocolOptions: { version: '2026-10-21', parentOnly: true },
+  }, resolveProtocolAdapter('anthropic-messages'))
+  const simpleTarget = createMainProtocolTarget({}, resolveProtocolAdapter())
   return {
     _providerName: 'openai',
     model: 'gpt-4o', apiKey: 'sk-main', url: 'https://main/v1',
     simpleModel: 'gpt-4o-mini', simpleApiKey: 'sk-simple', simpleUrl: 'https://simple/v1',
+    mainTarget, simpleTarget,
     tools: [{ name: 'read_file', description: 'r', parameters: {}, execute: async () => 'x' }],
     hooks: {}, knowledgeBase: null, tokenBudget: null, validateStreamCompletion: true,
     memory,
@@ -31,7 +39,9 @@ function fakeParent() {
 /** 造一个"永远 429"的假子 agent 工厂——每次 createAgent 调用即一次 attempt。 */
 function scriptedAgent(script) {
   let i = 0
-  return () => {
+  const calls = []
+  const factory = (options) => {
+    calls.push(options)
     const step = script[Math.min(i, script.length - 1)]
     i += 1
     return {
@@ -44,6 +54,8 @@ function scriptedAgent(script) {
       },
     }
   }
+  factory.calls = calls
+  return factory
 }
 
 const byName = (tools, name) => tools.find(t => t.name === name)
@@ -106,4 +118,42 @@ test('opts.subagents.retry 缺省字段（如 backoffMs）不再被 runtime.js �
   const elapsed = Date.now() - start
   assert.match(out, /^\[agent:general-purpose-1 succeeded\]/m)
   assert.ok(elapsed < 1000, `backoffMs: 0 should skip the exponential backoff wait, took ${elapsed}ms`)
+})
+
+test('model alias 的 ProtocolTarget 经 runtime 解析并传入 child Agent', async () => {
+  const cases = [
+    {
+      alias: 'inherit-main', spec: {},
+      expectedProtocol: 'anthropic-messages',
+      expectedOptions: { version: '2026-10-21', parentOnly: true },
+    },
+    {
+      alias: 'changed-default', spec: { model: 'other-model' },
+      expectedProtocol: 'openai-chat-completions', expectedOptions: {},
+    },
+    {
+      alias: 'changed-explicit',
+      spec: {
+        model: 'claude-sonnet', apiKey: 'sk-anthropic', url: 'https://api.anthropic.com/v1/messages',
+        protocol: 'anthropic-messages', protocolOptions: { version: 'custom-version' },
+      },
+      expectedProtocol: 'anthropic-messages', expectedOptions: { version: 'custom-version' },
+    },
+  ]
+
+  for (const row of cases) {
+    const createAgent = scriptedAgent(['ok'])
+    const rt = createSubagentRuntime({
+      parent: fakeParent(), createAgent,
+      modelAliases: { [row.alias]: row.spec },
+      retry: { backoffMs: 0 },
+    })
+    const out = await byName(rt.tools, 'agent').execute({
+      description: 'd', prompt: 'p', model: row.alias, run_in_background: false,
+    })
+    assert.match(out, /succeeded/)
+    const [childOpts] = createAgent.calls
+    assert.strictEqual(childOpts.protocol, row.expectedProtocol, row.alias)
+    assert.deepStrictEqual(childOpts.protocolOptions, row.expectedOptions, row.alias)
+  }
 })

@@ -10,6 +10,7 @@ import {
   streamChatIter, LlmStreamIncompleteError,
   withRetry, isRetryableError, computeRetryDelayMs, LlmApiError,
 } from './llm-client.js'
+import { AnthropicApiError } from './protocols/anthropic/errors.js'
 
 const ORIGINAL_FETCH = globalThis.fetch
 
@@ -121,6 +122,42 @@ describe('isRetryableError', () => {
     assert.equal(isRetryableError(abort), false)
   })
 
+  it('Anthropic x-should-retry directives override status defaults', () => {
+    assert.equal(isRetryableError(new AnthropicApiError({
+      status: 503,
+      type: 'overloaded_error',
+      message: 'busy',
+      shouldRetry: 'false',
+    })), false)
+    assert.equal(isRetryableError(new AnthropicApiError({
+      status: 400,
+      type: 'invalid_request_error',
+      message: 'retry explicitly requested',
+      shouldRetry: 'TRUE',
+    })), true)
+  })
+
+  it('invalid Anthropic directives fall back to bounded status rules', () => {
+    assert.equal(isRetryableError(new AnthropicApiError({
+      status: 503,
+      type: 'overloaded_error',
+      message: 'busy',
+      shouldRetry: 'later',
+    })), true)
+    assert.equal(isRetryableError(new AnthropicApiError({
+      status: 400,
+      type: 'invalid_request_error',
+      message: 'bad request',
+      shouldRetry: 'later',
+    })), false)
+  })
+
+  it('does not apply Anthropic directives to legacy OpenAI errors', () => {
+    assert.equal(isRetryableError(new LlmApiError(503, '', {
+      'x-should-retry': 'false',
+    })), true)
+  })
+
   // Finding I-2: `err instanceof TypeError` used to retry ANY TypeError,
   // including deterministic programmer errors thrown inside the retried
   // closure (e.g. JSON.stringify(BigInt)) — turning an instant failure into
@@ -169,8 +206,15 @@ describe('computeRetryDelayMs', () => {
   })
 
   it('retry-after above 60s is clamped to 60s', () => {
-    const err = new LlmApiError(429, '', { 'retry-after': '600' })
-    assert.equal(computeRetryDelayMs(err, 0), 60_000)
+    const seconds = new LlmApiError(429, '', { 'retry-after': '600' })
+    const milliseconds = new LlmApiError(429, '', { 'retry-after-ms': '600001' })
+    assert.equal(computeRetryDelayMs(seconds, 0), 60_000)
+    assert.equal(computeRetryDelayMs(milliseconds, 0), 60_000)
+  })
+
+  it('partially numeric retry-after values are invalid and use backoff', () => {
+    const err = new LlmApiError(429, '', { 'retry-after': '2 seconds' })
+    assert.equal(computeRetryDelayMs(err, 0, 0), 0)
   })
 
   it('garbage / negative retry-after falls back to backoff', () => {
@@ -193,6 +237,18 @@ describe('withRetry', () => {
     assert.equal(calls, 2)
   })
 
+  it('bounds repeated network retries to maxRetries', async () => {
+    let calls = 0
+    await assert.rejects(
+      withRetry(async () => {
+        calls++
+        throw new TypeError('terminated')
+      }, { maxRetries: 2, baseDelayMs: 0 }),
+      error => error instanceof TypeError && error.message === 'terminated',
+    )
+    assert.equal(calls, 3)
+  })
+
   it('does not retry 400', async () => {
     let calls = 0
     await assert.rejects(
@@ -210,6 +266,22 @@ describe('withRetry', () => {
       return 'ok'
     }, { baseDelayMs: 1 })
     assert.equal(result, 'ok')
+  })
+
+  it('aborts retry-after sleep immediately with a normalized AbortError', async () => {
+    const controller = new AbortController()
+    let calls = 0
+    const pending = withRetry(async () => {
+      calls++
+      throw new LlmApiError(429, '', { 'retry-after-ms': '60000' })
+    }, { signal: controller.signal })
+
+    queueMicrotask(() => controller.abort(new Error('stop retry sleep')))
+    await assert.rejects(
+      pending,
+      error => error?.name === 'AbortError' && error.message === 'stop retry sleep',
+    )
+    assert.equal(calls, 1)
   })
 
   it('LlmApiError from a real 429 Response carries lowercase headers', async () => {

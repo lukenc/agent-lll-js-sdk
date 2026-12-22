@@ -30,6 +30,13 @@ export {
   estimateToolsTokens, headerFingerprint, ROLE_OVERHEAD, BLOCK_OVERHEAD,
 } from './context-manager.js'
 export { streamChat, syncChat, streamChatIter, LlmApiError, LlmStreamIncompleteError, withRetry, isRetryableError, computeRetryDelayMs } from './llm-client.js'
+export {
+  OPENAI_CHAT_COMPLETIONS_PROTOCOL,
+  ANTHROPIC_MESSAGES_PROTOCOL,
+  DEFAULT_ANTHROPIC_VERSION,
+  LLM_PROTOCOLS,
+  LlmProtocolAdaptationError,
+} from './protocols/index.js'
 export { PlanAndExecuteStrategy, PlanStep, StepStatus, parsePlan } from './plan-and-execute.js'
 export { TelemetryBus, newTraceId, newSpanId, childContext, extractUsage, utf8ByteLength } from './telemetry.js'
 export {
@@ -47,6 +54,32 @@ export {
   readMcpToolMetadata,
   serializeMcpToolForBrowser,
   summarizeMcpOutputSchema,
+  MCPAuthRequiredError,
+  MCPConfigError,
+  SUPPORTED_PROTOCOL_VERSIONS,
+  MCP_ERROR_CODES,
+  MCP_LOG_LEVELS,
+  finishMcpAuth,
+  MCPManager,
+  MCP_RESOURCE_TOOL_NAMES,
+  parseMcpConfig,
+  expandVariables,
+  createLlmSamplingHandler,
+  createLoopbackOAuthCallback,
+  createFileAuthStorage,
+  createOAuthProvider,
+  createMemoryAuthStorage,
+  MCP_AUTH_STORAGE_KEYS,
+  MCP_AUTH_KEY_PREFIX,
+  assertMCPAuthStorage,
+  createLocalStorageAuthStorage,
+  createIndexedDBAuthStorage,
+  createIpcAuthStorage,
+  createSafeStorageAuthStorage,
+  runMCPAuthStorageConformance,
+  OAuthError,
+  parseWWWAuthenticate,
+  parseAuthorizationCallback,
 } from './mcp/index.js'
 export {
   createSkillRegistry,
@@ -117,3 +150,6 @@ export {
   getDefaultContextWindow,
 } from './model-registry.js'
 export { resolveContextConfig, estimatePressure } from './context-window.js'
+
+// 思考型模型：思考字段各家名字不同（reasoning_content / reasoning），读 memory 时经 reasoningText 取文本。
+export { reasoningText, REASONING_FIELDS } from './reasoning.js'

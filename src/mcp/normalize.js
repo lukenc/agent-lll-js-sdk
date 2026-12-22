@@ -1,125 +1,149 @@
 import { contentResult } from '../content/parts.js'
 
 /**
- * CallToolResult 归一化 — 将 MCP `tools/call` 响应的 `result` 结构归一化为
- * 供 LLM 消费的单一字符串。
+ * CallToolResult 归一化 —— 把 MCP `tools/call` 的结果变成模型能读的形态。
  *
- * 规则(对应 design §Components `normalize.js` / Property 11):
- *   1. `result.isError === true`:返回
- *      `'Error from MCP tool "<rawName>": ' + normalizeContent(result)`
- *      (Requirement 6.9);
- *   2. 否则返回 `normalizeContent(result)`。
+ * 返回值:
+ *   - 一般情况:单个字符串;
+ *   - 非 `isError` 且含白名单格式图片(`image` 块,或 blob 为图片的嵌入资源)时:
+ *     `contentResult`(文本块 + `image_url` 块),由 Agent 按 `vision` 决定发给模型,
+ *     或以 `unsupported_content` 工具级失败(见 docs/design/multimodal.md)。
  *
- * `normalizeContent(result)`:
- *   A. `result.content` 为非空数组 → 按 Content_Part 的 `type` 分支:
- *      - `'text'`          → 原样保留 `text` 字段内容;
- *      - `'image'`         → `[mcp:image mimeType=<mime>]`;
- *      - `'audio'`         → `[mcp:audio mimeType=<mime>]`;
- *      - `'resource_link'` → `[mcp:resource_link uri=<uri>]`;
- *      - `'resource'`      → `[mcp:resource uri=<resource.uri>]`;
- *      - 其他未知 type     → `[mcp:<type>]`;
- *      然后以 `'\n'` 连接所有片段(Requirements 6.6, 6.7);
- *   B. `result.content` 缺失或为空数组,且 `result.structuredContent` 存在 →
- *      返回 `JSON.stringify(result.structuredContent)`(Requirement 6.8);
- *   C. 都空 → 返回空字符串。
- *
- * 返回值:`string`;**例外**——非 isError 且含白名单 `image` 部件(png/jpeg/webp/gif)时
- * 返回 `contentResult`(文本部件原文、image → image_url data URL、其余类型仍是占位),
- * 由 Agent 按 `vision` 决定发给模型或以 unsupported_content 工具级失败。
- *
- * @see Requirements 6.6, 6.7, 6.8, 6.9
+ * 各内容块的文本形态:
+ *   - `text`          → 原文;
+ *   - `image`         → 白名单格式且可上行时见上;否则 `[mcp:image mimeType=<mime>]`;
+ *   - `audio`         → `[mcp:audio mimeType=<mime>]`;
+ *   - `resource_link` → `[mcp:resource_link uri=<uri> name="<name>" mimeType=<mime>]`,
+ *                       有 description 时另起一行附上 —— 模型据此决定要不要去读这个资源;
+ *   - `resource`(嵌入资源)→ 带 `text` 时**原文全文**跟在 `[mcp:resource uri=… mimeType=…]`
+ *                       头后面(早先只留占位符,模型看不到文件内容);`blob` 为白名单图片时
+ *                       当图片处理,其余 blob 只给 `[mcp:resource uri=… mimeType=… blob=<n> bytes]`;
+ *   - 未知 type        → `[mcp:<type>]`。
+ * `content` 为空时退回 `structuredContent` 的 JSON。`isError: true` 时加前缀
+ * `Error from MCP tool "<rawName>": `,且图片一律只留占位(错误结果不带图)。
  */
 
+const WIRE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+
+function attr(name, value) {
+  if (value === undefined || value === null || value === '') return ''
+  const s = String(value)
+  return /[\s"\]]/.test(s) ? ` ${name}="${s.replace(/"/g, '\\"')}"` : ` ${name}=${s}`
+}
+
+function base64Bytes(data) {
+  if (typeof data !== 'string') return 0
+  const clean = data.replace(/\s+/g, '')
+  const padding = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0
+  return Math.max(0, Math.floor(clean.length * 3 / 4) - padding)
+}
+
 /**
- * 把单个 Content_Part 渲染成字符串片段。
+ * 单个内容块的纯文本形态(不做图片上行)。
  *
- * 设计取舍:对非 text 类型,我们只输出规范里定义的最小摘要字段(image/audio
- * 的 `mimeType`、resource_link 的 `uri`、resource 的 `resource.uri`),不泄露
- * 原始 base64 负载、binary blob 或其他大体积/敏感字段。未知 type 只输出
- * `[mcp:<type>]`,保持对未来规范扩展的向前兼容。
- *
- * @param {object} part  Content_Part 对象,期望含 `type` 字段
+ * @param {object} part
  * @returns {string}
  */
-function renderContentPart(part) {
-  // 防御性:part 非对象或无 type 字段时按未知类型处理
+export function renderContentPart(part) {
   if (part === null || typeof part !== 'object') {
     return '[mcp:unknown]'
   }
-  const type = part.type
-  switch (type) {
-    case 'text': {
-      // Req 6.6:保留每一份 text 字段的原文
-      const text = part.text
-      return typeof text === 'string' ? text : ''
-    }
+  switch (part.type) {
+    case 'text':
+      return typeof part.text === 'string' ? part.text : ''
     case 'image':
       return `[mcp:image mimeType=${String(part.mimeType ?? '')}]`
     case 'audio':
       return `[mcp:audio mimeType=${String(part.mimeType ?? '')}]`
-    case 'resource_link':
-      return `[mcp:resource_link uri=${String(part.uri ?? '')}]`
+    case 'resource_link': {
+      const head = `[mcp:resource_link${attr('uri', part.uri)}${attr('name', part.title ?? part.name)}${attr('mimeType', part.mimeType)}]`
+      return typeof part.description === 'string' && part.description.length > 0
+        ? `${head}\n${part.description}`
+        : head
+    }
     case 'resource': {
-      const resource = part.resource
-      const uri = resource && typeof resource === 'object' ? resource.uri : undefined
-      return `[mcp:resource uri=${String(uri ?? '')}]`
+      const resource = part.resource && typeof part.resource === 'object' ? part.resource : {}
+      const head = `[mcp:resource${attr('uri', resource.uri)}${attr('mimeType', resource.mimeType)}`
+      if (typeof resource.text === 'string') return `${head}]\n${resource.text}`
+      if (typeof resource.blob === 'string') return `${head} blob=${base64Bytes(resource.blob)} bytes]`
+      return `${head}]`
     }
     default:
-      // 未知 type:只输出 type 名字,不暴露未知字段
-      return `[mcp:${String(type ?? 'unknown')}]`
+      return `[mcp:${String(part.type ?? 'unknown')}]`
   }
 }
 
-/**
- * 归一化 `result.content` + `structuredContent` 为字符串(不考虑 isError)。
- *
- * @param {object} result  MCP_Call_Result
- * @returns {string}
- */
+/** 是否可作为图片直接发给视觉模型:白名单格式 + 非空 base64。 */
+function wireImageOf(part) {
+  if (part?.type === 'image') {
+    const mime = String(part.mimeType ?? '').toLowerCase()
+    if (typeof part.data === 'string' && part.data.length > 0 && WIRE_IMAGE_TYPES.has(mime)) {
+      return { mime, data: part.data }
+    }
+    return null
+  }
+  if (part?.type === 'resource' && part.resource && typeof part.resource === 'object') {
+    const mime = String(part.resource.mimeType ?? '').toLowerCase()
+    if (typeof part.resource.blob === 'string' && part.resource.blob.length > 0 && WIRE_IMAGE_TYPES.has(mime)) {
+      return { mime, data: part.resource.blob }
+    }
+  }
+  return null
+}
+
 function normalizeContent(result) {
   const content = result?.content
   if (Array.isArray(content) && content.length > 0) {
     return content.map(renderContentPart).join('\n')
   }
-  // content 缺失/为空数组:尝试 structuredContent fallback (Req 6.8)
   const structured = result?.structuredContent
   if (structured !== undefined && structured !== null) {
     try {
       return JSON.stringify(structured)
     } catch {
-      // JSON.stringify 只在循环引用等极端场景下抛错;降级为空串保持"永远返回 string"的契约
       return ''
     }
   }
   return ''
 }
 
-const WIRE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
-
-function isWireImage(part) {
-  return part?.type === 'image'
-    && typeof part.data === 'string' && part.data.length > 0
-    && WIRE_IMAGE_TYPES.has(String(part.mimeType ?? '').toLowerCase())
-}
-
 /**
- * 归一化 MCP_Call_Result 为 LLM 消费的内容。
- *
- * @param {object} result        MCP `tools/call` 响应的 `result` 字段
- * @param {string} rawToolName   server 原始工具名 (rawName),用于 isError 前缀
- * @returns {string|object}      字符串;含白名单图片时为 contentResult
+ * @param {object} result   MCP CallToolResult
+ * @param {string} rawToolName
+ * @returns {string | object}  字符串,或含图片时的 contentResult
  */
 export function normalizeCallToolResult(result, rawToolName) {
   const body = normalizeContent(result ?? {})
   if (result?.isError === true) {
-    // Req 6.9:错误响应以固定前缀拼接归一化 body,不抛异常
     return `Error from MCP tool "${String(rawToolName ?? '')}": ${body}`
   }
   const content = result?.content
-  if (Array.isArray(content) && content.some(isWireImage)) {
-    return contentResult(content.map(part => isWireImage(part)
-      ? { type: 'image_url', image_url: { url: `data:${String(part.mimeType).toLowerCase()};base64,${part.data}` } }
-      : { type: 'text', text: renderContentPart(part) }))
+  if (Array.isArray(content) && content.some((p) => wireImageOf(p))) {
+    const parts = []
+    for (const part of content) {
+      const img = wireImageOf(part)
+      if (img) {
+        // 嵌入资源形式的图片:先给一行出处,再给图。
+        if (part.type === 'resource') parts.push({ type: 'text', text: `[mcp:resource${attr('uri', part.resource.uri)}${attr('mimeType', img.mime)}]` })
+        parts.push({ type: 'image_url', image_url: { url: `data:${img.mime};base64,${img.data}` } })
+      } else {
+        parts.push({ type: 'text', text: renderContentPart(part) })
+      }
+    }
+    return contentResult(parts)
   }
   return body
+}
+
+/**
+ * `resources/read` 结果(`{ contents: [...] }`)的模型可读形态,规则与嵌入资源一致。
+ *
+ * @param {object} result
+ * @returns {string | object}
+ */
+export function normalizeReadResourceResult(result) {
+  const contents = Array.isArray(result?.contents) ? result.contents : []
+  const asParts = contents.map((c) => ({ type: 'resource', resource: c }))
+  if (asParts.length === 0) return ''
+  return normalizeCallToolResult({ content: asParts }, '')
 }

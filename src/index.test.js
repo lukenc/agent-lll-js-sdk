@@ -11,8 +11,10 @@
 
 import { test } from 'node:test'
 import { strict as assert } from 'node:assert'
+import { readFile } from 'node:fs/promises'
 import * as pkg from './index.js'
 import * as filterMod from './tool-filter.js'
+import * as protocols from './protocols/index.js'
 
 const EXISTING_SYMBOLS = [
   'Agent',
@@ -135,4 +137,109 @@ test('[SMOKE] src/index.js — multimodal symbols exported', () => {
   }
   assert.ok(new pkg.UnsupportedContentError({ code: 'vision_disabled' }) instanceof Error)
   assert.ok(new pkg.InvalidContentError({ code: 'bad_part_type', partIndex: 0 }) instanceof Error)
+})
+
+const PUBLIC_PROTOCOL_SYMBOLS = [
+  'OPENAI_CHAT_COMPLETIONS_PROTOCOL',
+  'ANTHROPIC_MESSAGES_PROTOCOL',
+  'DEFAULT_ANTHROPIC_VERSION',
+  'LLM_PROTOCOLS',
+  'LlmProtocolAdaptationError',
+]
+
+const INTERNAL_PROTOCOL_SYMBOLS = [
+  // Closed registry and target/capability helpers.
+  'normalizeProtocol',
+  'resolveProtocolAdapter',
+  'registerProtocol',
+  'registerProtocolAdapter',
+  'createMainProtocolTarget',
+  'deriveSidecarProtocolTarget',
+  'deriveSubagentProtocolTarget',
+  'deriveMcpSamplingProtocolTarget',
+  'defineAdapterCapabilities',
+  'preflightAdapterCapabilities',
+  // Built-in adapters, wire codecs, stream implementations, and test seams.
+  'openAIChatCompletionsAdapter',
+  'createAnthropicMessagesAdapter',
+  'prepareOpenAIModelRequest',
+  'prepareAnthropicModelRequest',
+  'encodeAnthropicRequest',
+  'encodeAnthropicEntries',
+  'encodeAnthropicTools',
+  'decodeAnthropicResponse',
+  'decodeAnthropicSseFrames',
+  'parseAnthropicSseFrame',
+  'AnthropicNamedSseDecoder',
+  'AnthropicStreamAccumulator',
+  'OpenAIModelStreamAccumulator',
+  'invokeModel',
+  'iterateModel',
+  'installTestProtocolAdapter',
+  // Protocol-neutral model I/O and ProviderState remain internal contracts.
+  'createModelRequest',
+  'createModelTurnResult',
+  'createNormalizedToolCall',
+  'createProviderState',
+  'cloneProviderState',
+  'getProviderStateRouting',
+  'attachProviderState',
+  'readProviderState',
+  'describeProviderBindings',
+  'validateProviderReplay',
+  'DEFAULT_ANTHROPIC_MAX_TOKENS',
+  'stableJsonStringify',
+]
+
+test('[SMOKE] src/index.js — stable protocol API is re-exported with binding identity', () => {
+  for (const name of PUBLIC_PROTOCOL_SYMBOLS) {
+    assert.notEqual(typeof pkg[name], 'undefined', `missing protocol export: ${name}`)
+    assert.equal(pkg[name], protocols[name], `${name} must preserve re-export binding identity`)
+  }
+
+  assert.equal(pkg.OPENAI_CHAT_COMPLETIONS_PROTOCOL, 'openai-chat-completions')
+  assert.equal(pkg.ANTHROPIC_MESSAGES_PROTOCOL, 'anthropic-messages')
+  assert.equal(pkg.DEFAULT_ANTHROPIC_VERSION, '2026-10-21')
+  assert.deepEqual(pkg.LLM_PROTOCOLS, [
+    pkg.OPENAI_CHAT_COMPLETIONS_PROTOCOL,
+    pkg.ANTHROPIC_MESSAGES_PROTOCOL,
+  ])
+  assert.ok(Object.isFrozen(pkg.LLM_PROTOCOLS), 'LLM_PROTOCOLS must be frozen')
+  assert.ok(new pkg.LlmProtocolAdaptationError('safe') instanceof Error)
+
+  const reExportedProtocolBarrelNames = Object.keys(protocols)
+    .filter(name => Object.hasOwn(pkg, name))
+    .sort()
+  assert.deepEqual(
+    reExportedProtocolBarrelNames,
+    [...PUBLIC_PROTOCOL_SYMBOLS].sort(),
+    'src/index.js must expose only the spec-defined protocol barrel surface',
+  )
+})
+
+test('[SMOKE] src/index.js — protocol internals and test seams remain private', () => {
+  for (const name of INTERNAL_PROTOCOL_SYMBOLS) {
+    assert.equal(pkg[name], undefined, `private protocol symbol leaked from src/index.js: ${name}`)
+  }
+})
+
+test('[SMOKE] registerProvider remains URL-only and cannot mutate protocol selection', () => {
+  const name = 'task-15-1-url-only-provider'
+  const url = 'https://task-15-1.invalid/v1/chat/completions'
+  const protocolsBefore = [...pkg.LLM_PROTOCOLS]
+
+  pkg.registerProvider(name, {
+    url,
+    protocol: 'openai-responses',
+    adapter: { unsafe: true },
+  })
+
+  assert.equal(pkg.resolveProviderUrl(name), url)
+  assert.deepEqual(pkg.LLM_PROTOCOLS, protocolsBefore)
+  assert.equal(pkg.LLM_PROTOCOLS.includes('openai-responses'), false)
+})
+
+test('[SMOKE] package manifest has no runtime dependencies', async () => {
+  const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.deepEqual(manifest.dependencies ?? {}, {})
 })

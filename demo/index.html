@@ -88,6 +88,11 @@ body {
   color: var(--muted); padding: 4px 10px; border-left: 2px solid var(--line);
 }
 .msg.tool { border-left-color: var(--sl-color-success-400); }
+.msg.reasoning {
+  align-self: flex-start; max-width: 85%; font-size: 12.5px; color: var(--muted); font-style: italic;
+  padding: 4px 10px; border-left: 2px solid var(--line); white-space: pre-wrap;
+}
+.msg.reasoning::before { content: '思考 · '; color: var(--faint); font-style: normal; font-weight: 600; }
 .msg.step { border-left-color: var(--sl-color-warning-400); }
 .msg.plan { border-left-color: var(--sl-color-primary-400); color: var(--text); font-family: inherit; font-size: 13px; }
 .msg.phase {
@@ -126,6 +131,25 @@ body {
 
 /* ===== 提问横幅（必须先处理，所以紧贴输入框上方） ===== */
 .ask-banner { padding: 0 max(20px, calc((100% - 820px) / 2)) 10px; }
+/* MCP 面板：贴配置、服务端状态、待处理的交互。样式跟子 Agent 面板一致，安静为主。 */
+.mcp-panel { display: flex; flex-direction: column; gap: 10px; }
+.mcp-panel .sa-empty { padding: 14px; }
+.mcp-panel sl-textarea::part(textarea) { font-family: var(--mono); font-size: 11.5px; }
+.mcp-servers { display: flex; flex-direction: column; gap: 4px; }
+.mcp-server { font-size: 12px; display: grid; grid-template-columns: 7px 1fr; column-gap: 8px; row-gap: 2px; align-items: baseline; }
+.mcp-server .dot { width: 7px; height: 7px; border-radius: 50%; translate: 0 -1px; }
+.mcp-server .name { font-weight: 600; }
+.mcp-server .detail { grid-column: 2; display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.mcp-server .dot.ok { background: var(--sl-color-success-500); }
+.mcp-server .dot.warn { background: var(--sl-color-warning-500); }
+.mcp-server .dot.err { background: var(--sl-color-danger-500); }
+.mcp-server .meta { color: var(--faint); }
+.mcp-server a { color: var(--accent); word-break: break-all; }
+.mcp-interaction { border: 1px solid var(--line); border-radius: 10px; padding: 10px; font-size: 12.5px; display: flex; flex-direction: column; gap: 8px; }
+.mcp-interaction .fields { display: flex; flex-direction: column; gap: 6px; }
+.mcp-interaction .args { font-family: var(--mono); font-size: 11.5px; background: var(--line-soft); padding: 6px 8px; border-radius: 6px; white-space: pre-wrap; }
+.mcp-interaction .actions { display: flex; gap: 6px; }
+.mcp-logs { font-family: var(--mono); font-size: 11px; color: var(--muted); max-height: 120px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
 .ask-banner sl-alert::part(message) { display: flex; flex-direction: column; gap: 10px; }
 .ask-banner .ask-form { display: flex; gap: 8px; }
 .ask-banner .ask-form sl-input { flex: 1; }
@@ -171,6 +195,20 @@ body {
 .metric { background: var(--line-soft); border-radius: 8px; padding: 6px 8px; display: flex; flex-direction: column; gap: 1px; }
 .metric .label { color: var(--muted); font-size: 10.5px; }
 .metric .value { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--text); }
+.model-observe {
+  border: 1px solid var(--line); border-radius: 10px; padding: 9px; display: flex; flex-direction: column; gap: 7px;
+  background: linear-gradient(180deg, #fff, #fbfcfd);
+}
+.model-observe .observe-head { display: flex; align-items: baseline; gap: 7px; min-width: 0; }
+.model-observe .observe-protocol { font-family: var(--mono); font-size: 11px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.model-observe .observe-system { margin-left: auto; color: var(--muted); font-family: var(--mono); }
+.model-observe .observe-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+.model-observe .observe-cell { min-width: 0; padding: 5px 6px; border-radius: 6px; background: var(--line-soft); }
+.model-observe .observe-cell span { display: block; }
+.model-observe .observe-cell .label { color: var(--faint); font-size: 9.5px; }
+.model-observe .observe-cell .value { font-family: var(--mono); color: var(--text); overflow-wrap: anywhere; }
+.model-observe .observe-request { color: var(--muted); font-family: var(--mono); overflow-wrap: anywhere; }
+.model-observe .observe-error { color: var(--sl-color-danger-700); background: var(--sl-color-danger-50); border-radius: 6px; padding: 6px 8px; }
 .tabs { display: flex; gap: 4px; padding: 0 12px; border-bottom: 1px solid var(--line); }
 .tabs button {
   border: none; background: none; font: inherit; font-size: 12.5px; color: var(--muted);
@@ -242,6 +280,16 @@ sl-drawer::part(body) { padding-top: 4px; }
 .section .help { font-size: 12px; color: var(--faint); margin-top: 8px; line-height: 1.55; }
 .section sl-radio-group sl-radio { margin-bottom: 8px; }
 .section sl-radio .desc { display: block; font-size: 12px; color: var(--faint); }
+.model-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.model-grid .wide { grid-column: 1 / -1; }
+.protocol-note {
+  margin-top: 10px; padding: 9px 10px; border: 1px solid var(--sl-color-primary-100);
+  border-radius: 8px; background: var(--accent-soft); color: var(--muted); font-size: 12px; line-height: 1.55;
+}
+.anthropic-fields { margin-top: 12px; padding: 11px; border: 1px solid var(--line); border-radius: 10px; background: #fbfcfd; }
+.anthropic-fields h4 { font-size: 11px; color: var(--muted); margin-bottom: 9px; letter-spacing: .03em; text-transform: uppercase; }
+.anthropic-fields[hidden] { display: none; }
+.thinking-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .kv { display: grid; grid-template-columns: 72px 1fr; gap: 8px 12px; font-size: 13px; align-items: start; }
 .kv dt { color: var(--muted); }
 .kv dd { color: var(--text); word-break: break-word; }
@@ -252,6 +300,11 @@ sl-drawer::part(body) { padding-top: 4px; }
 @media (max-width: 900px) {
   .telemetry { position: fixed; right: 0; top: 56px; bottom: 0; z-index: 10; box-shadow: -8px 0 24px rgba(16,24,40,.12); }
   .nav { display: none; }
+}
+@media (max-width: 520px) {
+  .model-grid, .thinking-row { grid-template-columns: 1fr; }
+  .model-grid .wide { grid-column: auto; }
+  .model-observe .observe-row { grid-template-columns: 1fr 1fr; }
 }
 </style>
 </head>
@@ -330,10 +383,28 @@ sl-drawer::part(body) { padding-top: 4px; }
           <div class="metric"><span class="label">output tok</span><span class="value" id="sOut">0</span></div>
         </div>
       </div>
+      <div>
+        <div class="group-title">当前模型调用</div>
+        <div class="model-observe" id="modelObserve" aria-live="polite">
+          <div class="observe-head">
+            <span class="observe-protocol" id="oProtocol">openai-chat-completions</span>
+            <span class="observe-system" id="oSystem">system —</span>
+          </div>
+          <div class="observe-row" aria-label="归一化用量">
+            <div class="observe-cell"><span class="label">input</span><span class="value" id="oInput">—</span></div>
+            <div class="observe-cell"><span class="label">output</span><span class="value" id="oOutput">—</span></div>
+            <div class="observe-cell"><span class="label">cached</span><span class="value" id="oCached">—</span></div>
+            <div class="observe-cell"><span class="label">reasoning</span><span class="value" id="oReasoning">—</span></div>
+          </div>
+          <div class="observe-request" id="oRequest">request id —</div>
+          <div class="observe-error" id="oError" role="alert" hidden></div>
+        </div>
+      </div>
     </div>
     <div class="tabs">
       <button class="active" data-tab="events" onclick="showTab('events')">事件流</button>
       <button data-tab="subagents" onclick="showTab('subagents')">子 Agent <span class="count" id="saSummary">—</span></button>
+      <button data-tab="mcp" onclick="showTab('mcp')">MCP <span class="count" id="mcpSummary">—</span></button>
       <sl-button class="tab-action" size="small" variant="text" onclick="clearEvents()">清空</sl-button>
     </div>
     <div class="tab-panel active" id="events">
@@ -342,17 +413,80 @@ sl-drawer::part(body) { padding-top: 4px; }
     <div class="tab-panel" id="subagentPanel">
       <div id="saBody"><div class="sa-empty">未派出任何 subagent。</div></div>
     </div>
+    <div class="tab-panel" id="mcpPanel">
+      <div class="mcp-panel">
+        <div class="mcp-servers" id="mcpServers"><div class="sa-empty">还没有配置 MCP 服务端。<br>把 MCP Server README 里的 mcpServers 配置贴到下面，或点「填入示例」。</div></div>
+        <div id="mcpInteractions"></div>
+        <sl-textarea id="mcpConfigInput" rows="6" resize="vertical" placeholder="粘贴 MCP Server README 里的配置（JSON / JSONC / 整段 Markdown 都行）"></sl-textarea>
+        <div style="display:flex; gap:6px; align-items:center">
+          <sl-button size="small" variant="primary" onclick="applyMcpConfig()">接入</sl-button>
+          <sl-button size="small" onclick="fillMcpSample()">填入示例</sl-button>
+          <sl-button size="small" variant="text" onclick="toggleMcpLogs()">日志</sl-button>
+        </div>
+        <div class="mcp-logs" id="mcpLogs" style="display:none"></div>
+      </div>
+    </div>
   </aside>
 </div>
 
 <sl-drawer label="设置" id="settings">
+  <div class="section">
+    <h3>模型与线协议</h3>
+    <div class="model-grid">
+      <sl-select id="modelProvider" label="Provider" value="openai" hoist>
+        <sl-option value="openai">OpenAI</sl-option>
+        <sl-option value="anthropic">Anthropic</sl-option>
+        <sl-option value="deepseek">DeepSeek</sl-option>
+        <sl-option value="qwen">通义千问</sl-option>
+        <sl-option value="moonshot">Moonshot</sl-option>
+        <sl-option value="zhipu">智谱</sl-option>
+        <sl-option value="x-grok">xAI Grok</sl-option>
+        <sl-option value="xiaomi">小米 MiMo</sl-option>
+      </sl-select>
+      <sl-select id="modelProtocol" label="Protocol" value="openai-chat-completions" hoist>
+        <sl-option value="openai-chat-completions">OpenAI Chat Completions</sl-option>
+        <sl-option value="anthropic-messages">Anthropic Messages</sl-option>
+      </sl-select>
+      <sl-input class="wide" id="modelName" label="模型" value="gpt-4" autocomplete="off"></sl-input>
+    </div>
+    <div class="protocol-note" id="protocolNote">
+      Provider 只选择默认端点，Protocol 决定请求格式，二者不会自动联动。Claude 原生接口应同时选择 Anthropic 与 Anthropic Messages。
+    </div>
+    <div class="anthropic-fields" id="anthropicFields" hidden>
+      <h4>Anthropic Messages</h4>
+      <div class="model-grid">
+        <sl-input id="anthropicVersion" label="API version" value="2026-10-21" autocomplete="off"></sl-input>
+        <sl-input id="anthropicBeta" label="Beta（逗号分隔）" placeholder="可选" autocomplete="off"></sl-input>
+        <sl-select id="anthropicThinking" label="Thinking" value="off" hoist>
+          <sl-option value="off">省略（模型默认）</sl-option>
+          <sl-option value="adaptive">adaptive</sl-option>
+          <sl-option value="enabled">enabled</sl-option>
+          <sl-option value="between_tools">between_tools</sl-option>
+          <sl-option value="disabled">disabled</sl-option>
+        </sl-select>
+        <sl-input id="anthropicThinkingBudget" label="Thinking budget" type="number" min="1024" step="1" value="1024" disabled></sl-input>
+        <sl-select id="reasoningEffort" label="Effort" placeholder="省略（供应商默认）" clearable hoist>
+          <sl-option value="none">none</sl-option>
+          <sl-option value="minimal">minimal</sl-option>
+          <sl-option value="low">low</sl-option>
+          <sl-option value="medium">medium</sl-option>
+          <sl-option value="high">high</sl-option>
+          <sl-option value="xhigh">xhigh</sl-option>
+          <sl-option value="max">max</sl-option>
+        </sl-select>
+        <sl-input id="maxOutputTokens" label="最大输出 tokens" type="number" min="1" step="1" placeholder="协议默认 4096"></sl-input>
+      </div>
+      <div style="margin-top:10px"><sl-switch id="modelVision">允许图片输入</sl-switch></div>
+      <div class="help">这些设置通过服务端 <code>/model-config</code> 应用。页面只提交非敏感模型配置；凭据始终由服务端环境管理，不进入页面。</div>
+    </div>
+  </div>
   <div class="section">
     <h3>执行策略</h3>
     <sl-radio-group id="strategy" value="react">
       <sl-radio value="react">ReAct<span class="desc">边思考边行动，适合简单直接的任务（默认）</span></sl-radio>
       <sl-radio value="plan_and_execute">Plan &amp; Execute<span class="desc">先制定计划再逐步执行，适合复杂多步骤任务</span></sl-radio>
     </sl-radio-group>
-    <div class="help">切换策略会重建服务端 Agent，当前对话会被清空。</div>
+    <div class="help">更换模型配置或执行策略会重建服务端 Agent，当前对话会被清空；共享 MCP 连接会保留。</div>
   </div>
   <div class="section">
     <h3>界面</h3>
@@ -362,15 +496,19 @@ sl-drawer::part(body) { padding-top: 4px; }
     <h3>服务端能力 · 只读</h3>
     <dl class="kv">
       <dt>模型</dt><dd id="infoModel">—</dd>
+      <dt>协议</dt><dd id="infoProtocol">openai-chat-completions</dd>
+      <dt>系统</dt><dd id="infoSystem">—</dd>
+      <dt>端点</dt><dd id="infoEndpoint">—</dd>
+      <dt>凭据</dt><dd id="infoCredential">由服务端管理</dd>
       <dt>看图</dt><dd id="infoVision">—</dd>
       <dt>MCP</dt><dd id="infoMcp">—</dd>
       <dt>Skill</dt><dd id="infoSkill">—</dd>
     </dl>
-    <div class="help">这些由启动 <code>demo/server.js</code> 时的环境变量决定（PROVIDER / MODEL / VISION / MCP_SERVER_CMD / SKILLS_DIR）。</div>
+    <div class="help">模型设置只发送白名单配置。页面不接收、不存储、也不显示任何供应商凭据。</div>
   </div>
   <div class="drawer-foot" slot="footer">
     <sl-button onclick="settingsDrawer.hide()">取消</sl-button>
-    <sl-button variant="primary" onclick="applySettings()">应用</sl-button>
+    <sl-button id="settingsApply" variant="primary" onclick="applySettings()">应用</sl-button>
   </div>
 </sl-drawer>
 
@@ -383,26 +521,215 @@ const telemetryPanel = document.getElementById('telemetryPanel')
 const settingsDrawer = document.getElementById('settings')
 let sending = false
 
-// ---- 设置：抽屉里改，摘要栏只显示真正生效的东西 ----
-// 服务端的模型/MCP/Skill 由启动参数决定，这里只读；页面自己能改的只有策略和遥测面板开关。
-const serverInfo = { strategy: 'react', provider: null, model: null, vision: false, mcp: null, skills: null }
+// ---- 设置：provider 选端点，protocol 选线格式；模型配置只走无凭据的白名单端点。----
+const DEFAULT_MODEL_STATUS = Object.freeze({
+  provider: 'openai',
+  protocol: 'openai-chat-completions',
+  model: 'gpt-4',
+  url: null,
+  credentialConfigured: false,
+  vision: false,
+  reasoningEffort: null,
+  maxOutputTokens: null,
+  anthropic: { version: '2026-10-21', beta: [], thinking: null },
+  observability: null,
+})
+const serverInfo = {
+  strategy: 'react',
+  provider: DEFAULT_MODEL_STATUS.provider,
+  protocol: DEFAULT_MODEL_STATUS.protocol,
+  model: DEFAULT_MODEL_STATUS.model,
+  vision: false,
+  reasoningEffort: null,
+  modelConfig: DEFAULT_MODEL_STATUS,
+  mcp: null,
+  skills: null,
+}
+
+function ensureSelectValue(id, value) {
+  const select = document.getElementById(id)
+  const normalized = String(value ?? '')
+  if (normalized && ![...select.querySelectorAll('sl-option')].some(option => option.getAttribute('value') === normalized)) {
+    const option = document.createElement('sl-option')
+    option.setAttribute('value', normalized)
+    option.textContent = normalized
+    select.appendChild(option)
+  }
+  select.value = normalized
+}
+
+function populateModelForm() {
+  const status = serverInfo.modelConfig || DEFAULT_MODEL_STATUS
+  ensureSelectValue('modelProvider', status.provider || 'openai')
+  ensureSelectValue('modelProtocol', status.protocol || 'openai-chat-completions')
+  document.getElementById('modelName').value = status.model || 'gpt-4'
+  document.getElementById('anthropicVersion').value = status.anthropic?.version || '2026-10-21'
+  document.getElementById('anthropicBeta').value = (status.anthropic?.beta || []).join(', ')
+  document.getElementById('anthropicThinking').value = status.anthropic?.thinking?.type || 'off'
+  document.getElementById('anthropicThinkingBudget').value = status.anthropic?.thinking?.budget_tokens || 1024
+  document.getElementById('reasoningEffort').value = status.reasoningEffort ?? ''
+  document.getElementById('maxOutputTokens').value = status.maxOutputTokens ?? ''
+  document.getElementById('modelVision').checked = status.vision === true
+  syncModelFields()
+}
+
+function syncModelFields() {
+  const provider = document.getElementById('modelProvider').value || 'openai'
+  const protocol = document.getElementById('modelProtocol').value || 'openai-chat-completions'
+  const isAnthropic = protocol === 'anthropic-messages'
+  document.getElementById('anthropicFields').hidden = !isAnthropic
+  document.getElementById('anthropicThinkingBudget').disabled = document.getElementById('anthropicThinking').value !== 'enabled'
+  const note = document.getElementById('protocolNote')
+  note.textContent = provider === 'anthropic' && !isAnthropic
+    ? '当前组合只把端点切到 Anthropic，报文仍是 OpenAI Chat Completions。调用 Claude 原生接口时还需要选择 Anthropic Messages。'
+    : provider !== 'anthropic' && isAnthropic
+      ? '当前会用 Anthropic Messages 格式调用所选 Provider 的端点。仅当该端点明确兼容此协议时才使用这个组合。'
+      : 'Provider 只选择默认端点，Protocol 决定请求格式，二者不会自动联动。'
+}
+
+document.getElementById('modelProvider').addEventListener('sl-change', syncModelFields)
+document.getElementById('modelProtocol').addEventListener('sl-change', syncModelFields)
+document.getElementById('anthropicThinking').addEventListener('sl-change', syncModelFields)
 
 function openSettings() {
   document.getElementById('strategy').value = serverInfo.strategy
   document.getElementById('showTelemetry').checked = !telemetryPanel.classList.contains('collapsed')
+  populateModelForm()
   settingsDrawer.show()
 }
 
+function modelPatchFromForm() {
+  const thinkingType = document.getElementById('anthropicThinking').value || 'off'
+  const budgetValue = document.getElementById('anthropicThinkingBudget').value
+  const outputValue = document.getElementById('maxOutputTokens').value
+  const currentThinking = serverInfo.modelConfig?.anthropic?.thinking
+  const preservedDisplay = currentThinking?.type === thinkingType && typeof currentThinking.display === 'string'
+    ? { display: currentThinking.display }
+    : {}
+  let anthropicThinking = null
+  if (thinkingType === 'enabled') {
+    anthropicThinking = { type: 'enabled', budget_tokens: Number(budgetValue || 1024), ...preservedDisplay }
+  } else if (thinkingType !== 'off') {
+    anthropicThinking = { type: thinkingType, ...preservedDisplay }
+  }
+  return {
+    provider: document.getElementById('modelProvider').value || 'openai',
+    protocol: document.getElementById('modelProtocol').value || 'openai-chat-completions',
+    model: document.getElementById('modelName').value.trim(),
+    anthropicVersion: document.getElementById('anthropicVersion').value.trim() || '2026-10-21',
+    anthropicBeta: document.getElementById('anthropicBeta').value.trim() || null,
+    anthropicThinking,
+    reasoningEffort: String(document.getElementById('reasoningEffort').value || '') || null,
+    maxOutputTokens: outputValue === '' ? null : Number(outputValue),
+    vision: document.getElementById('modelVision').checked,
+  }
+}
+
+function modelPatchChanged(patch) {
+  const status = serverInfo.modelConfig || DEFAULT_MODEL_STATUS
+  const comparable = {
+    provider: status.provider,
+    protocol: status.protocol,
+    model: status.model,
+    anthropicVersion: status.anthropic?.version || '2026-10-21',
+    anthropicBeta: (status.anthropic?.beta || []).join(','),
+    anthropicThinking: status.anthropic?.thinking || null,
+    reasoningEffort: status.reasoningEffort ?? null,
+    maxOutputTokens: status.maxOutputTokens ?? null,
+    vision: status.vision === true,
+  }
+  const next = {
+    ...patch,
+    anthropicBeta: String(patch.anthropicBeta || '').split(',').map(v => v.trim()).filter(Boolean).join(','),
+  }
+  return JSON.stringify(comparable) !== JSON.stringify(next)
+}
+
 async function applySettings() {
+  const apply = document.getElementById('settingsApply')
   const strategy = document.getElementById('strategy').value
+  const patch = modelPatchFromForm()
+  const modelChanged = modelPatchChanged(patch)
+  const strategyChanged = strategy !== serverInfo.strategy
   toggleTelemetry(document.getElementById('showTelemetry').checked)
-  settingsDrawer.hide()
-  if (strategy !== serverInfo.strategy) await switchStrategy(strategy)
+  apply.loading = true
+  try {
+    if (modelChanged && !(await applyModelConfig(patch, { announce: !strategyChanged }))) return
+    if (strategyChanged) await switchStrategy(strategy)
+    settingsDrawer.hide()
+  } finally {
+    apply.loading = false
+  }
+}
+
+async function applyModelConfig(patch, { announce = true } = {}) {
+  try {
+    if (patch.provider !== serverInfo.provider) patch = { ...patch, url: null }
+    const res = await fetch('/model-config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config: patch }),
+    })
+    const data = await res.json()
+    if (!res.ok || !data.ok) throw new Error(data.error || ('Server returned ' + res.status))
+    applyModelStatus(data.config)
+    resetMetricsUI()
+    saManual.clear()
+    refreshSubagents()
+    if (announce) {
+      showWelcome(`已应用 ${data.config.provider} / ${data.config.protocol} / ${data.config.model}；模型配置变更已开始新会话。`)
+      eventsEl.innerHTML = '<div class="empty">模型配置已更新 — 下一次发送会使用新的 provider / protocol</div>'
+    }
+    return true
+  } catch (err) {
+    addMsg('error', `模型配置失败: ${err.message}`)
+    return false
+  }
+}
+
+function applyModelStatus(status) {
+  if (!status || typeof status !== 'object') return
+  serverInfo.modelConfig = status
+  serverInfo.provider = status.provider || 'openai'
+  serverInfo.protocol = status.protocol || 'openai-chat-completions'
+  serverInfo.model = status.model || 'gpt-4'
+  serverInfo.vision = status.vision === true
+  serverInfo.reasoningEffort = status.reasoningEffort ?? null
+  document.getElementById('composerHint').textContent = serverInfo.vision ? '可粘贴或附加图片' : ''
+  renderServerInfo()
+  renderModelObservability(status.observability)
+}
+
+function safeTelemetryError(error) {
+  if (!error || typeof error !== 'object') return '请求失败（错误详情已清洗）'
+  const type = String(error.type || 'model_error').replace(/[^a-z0-9_.-]/gi, '').slice(0, 64)
+  const message = String(error.message || '')
+    .replace(/(authorization|x-api-key|api[ _-]?key)\s*[:=]\s*\S+/gi, '$1=[redacted]')
+    .replace(/\b(?:sk|key)-[a-z0-9_-]{8,}\b/gi, '[redacted]')
+    .replace(/data:[^\s]+/gi, '[image]')
+    .slice(0, 160)
+  return message ? `${type}: ${message}` : `${type}: 请求失败（错误详情已清洗）`
+}
+
+function renderModelObservability(call, error = null) {
+  const usage = call?.usage || {}
+  document.getElementById('oProtocol').textContent = serverInfo.protocol || 'openai-chat-completions'
+  document.getElementById('oSystem').textContent = 'system ' + (call?.system || '—')
+  document.getElementById('oInput').textContent = usage.input_tokens ?? '—'
+  document.getElementById('oOutput').textContent = usage.output_tokens ?? '—'
+  document.getElementById('oCached').textContent = usage.cached_tokens ?? '—'
+  document.getElementById('oReasoning').textContent = usage.reasoning_tokens ?? '—'
+  document.getElementById('oRequest').textContent = 'request id ' + (call?.requestId || '—')
+  const errorEl = document.getElementById('oError')
+  errorEl.hidden = !error
+  errorEl.textContent = error ? safeTelemetryError(error) : ''
 }
 
 function renderSummary() {
   const tags = []
-  if (serverInfo.provider) tags.push({ text: serverInfo.provider + ' · ' + serverInfo.model, variant: 'primary' })
+  tags.push({ text: serverInfo.provider + ' · ' + serverInfo.model, variant: 'primary' })
+  tags.push({ text: serverInfo.protocol, variant: serverInfo.protocol === 'anthropic-messages' ? 'success' : 'neutral' })
+  if (serverInfo.reasoningEffort) tags.push({ text: 'effort · ' + serverInfo.reasoningEffort })
   if (serverInfo.strategy === 'plan_and_execute') tags.push({ text: 'Plan & Execute' })
   if (serverInfo.vision) tags.push({ text: '看图' })
   if (serverInfo.mcp && serverInfo.mcp.toolCount > 0) tags.push({ text: 'MCP · ' + serverInfo.mcp.toolCount + ' 个工具' })
@@ -426,9 +753,14 @@ function renderTags(host, tags) {
 }
 
 function renderServerInfo() {
-  document.getElementById('infoModel').innerHTML = serverInfo.provider
-    ? `<span class="mono">${esc(serverInfo.provider)} / ${esc(serverInfo.model)}</span>` : '—'
-  document.getElementById('infoVision').textContent = serverInfo.vision ? '开（VISION=1）' : '关'
+  const status = serverInfo.modelConfig || DEFAULT_MODEL_STATUS
+  document.getElementById('infoModel').innerHTML =
+    `<span class="mono">${esc(serverInfo.provider)} / ${esc(serverInfo.model)}</span>`
+  document.getElementById('infoProtocol').innerHTML = `<span class="mono">${esc(serverInfo.protocol)}</span>`
+  document.getElementById('infoSystem').textContent = status.observability?.system || '尚无模型调用'
+  document.getElementById('infoEndpoint').textContent = status.url || '使用 Provider 默认端点'
+  document.getElementById('infoCredential').textContent = status.credentialConfigured ? '已在服务端配置' : '服务端未配置'
+  document.getElementById('infoVision').textContent = serverInfo.vision ? '开' : '关'
   const mcp = serverInfo.mcp
   if (mcp && mcp.connected && mcp.toolCount > 0) {
     const label = mcp.connections && mcp.connections.length ? mcp.connections.map(c => c.name).join(', ') : (mcp.serverName || 'MCP')
@@ -515,6 +847,7 @@ async function send(followup = false) {
 
   if (!followup) renderContent(addMsg('user', ''), message)
   let assistantEl = null
+  let reasoningEl = null
 
   try {
     const res = await fetch('/chat', {
@@ -542,11 +875,19 @@ async function send(followup = false) {
           const event = JSON.parse(data)
           switch (event.type) {
             case 'delta':
+              reasoningEl = null
               if (!assistantEl) { assistantEl = addMsg('assistant', ''); assistantEl.classList.add('typing') }
               assistantEl.textContent += event.content
               chat.scrollTop = chat.scrollHeight
               break
+            case 'reasoning':
+              // 思考型模型的思维链。每段思考（工具调用之间）各占一块。
+              if (!reasoningEl) reasoningEl = addMsg('reasoning', '')
+              reasoningEl.textContent += event.content
+              chat.scrollTop = chat.scrollHeight
+              break
             case 'tool_start':
+              reasoningEl = null
               addMsg('tool', `🔧 ${event.name}`)
               break
             case 'tool_end': {
@@ -602,12 +943,17 @@ async function send(followup = false) {
               break
             case 'error':
               addMsg('error', event.message)
+              renderModelObservability(serverInfo.modelConfig?.observability, { type: 'run_error', message: event.message })
               break
             case 'telemetry':
-              renderTelemetry(event.name, event.payload)
+              renderTelemetry(event.name, event.payload, event.modelCall)
               break
             case 'metrics':
               renderMetrics(event.lastRun, event.session)
+              if (event.modelStatus) applyModelStatus(event.modelStatus)
+              break
+            case 'model_status':
+              applyModelStatus(event.modelStatus)
               break
             case 'context':
               renderContextSnapshot(event.context)
@@ -918,12 +1264,33 @@ function renderContextSnapshot(context) {
 // ==== Telemetry rendering ====
 
 function showTab(name) {
+  if (name === 'mcp') refreshMcpPanel()
   document.querySelectorAll('.tabs button[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === name))
   document.getElementById('events').classList.toggle('active', name === 'events')
   document.getElementById('subagentPanel').classList.toggle('active', name === 'subagents')
+  document.getElementById('mcpPanel').classList.toggle('active', name === 'mcp')
 }
 
-function renderTelemetry(name, payload) {
+function renderTelemetry(name, payload, modelCall = null) {
+  if (name === 'llm.call') {
+    const call = modelCall || {
+      system: typeof payload['gen_ai.system'] === 'string' ? payload['gen_ai.system'] : null,
+      operation: typeof payload['gen_ai.operation.name'] === 'string' ? payload['gen_ai.operation.name'] : null,
+      requestModel: typeof payload['gen_ai.request.model'] === 'string' ? payload['gen_ai.request.model'] : null,
+      responseModel: typeof payload['gen_ai.response.model'] === 'string' ? payload['gen_ai.response.model'] : null,
+      usage: {
+        input_tokens: payload['gen_ai.usage.input_tokens'] ?? null,
+        output_tokens: payload['gen_ai.usage.output_tokens'] ?? null,
+        cached_tokens: payload['gen_ai.usage.cached_tokens'] ?? null,
+        reasoning_tokens: payload['gen_ai.usage.reasoning_tokens'] ?? null,
+      },
+      requestId: typeof payload['gen_ai.response.request_id'] === 'string' ? payload['gen_ai.response.request_id'] : null,
+      ok: payload.ok === true,
+    }
+    serverInfo.modelConfig = { ...(serverInfo.modelConfig || DEFAULT_MODEL_STATUS), observability: call }
+    renderModelObservability(call, call.ok ? null : payload.error)
+    renderServerInfo()
+  }
   // 移除空状态提示
   const empty = eventsEl.querySelector('.empty')
   if (empty) empty.remove()
@@ -982,6 +1349,30 @@ function renderTelemetry(name, payload) {
     addMsg('phase', `❓ ${payload.agentName} 提问：${payload.question}`)
     refreshSubagents()
   }
+  // MCP：需要用户的事（填表 / 打开链接 / 确认 / 授权）落到聊天区，并切到 MCP 面板去处理；
+  // 进度与日志只进事件流（和 tool.call 一个层级）。
+  if (name === 'mcp.interaction') {
+    const what = payload.kind === 'approval'
+      ? `请求执行 ${payload.rawName || payload.toolName}，需要你确认`
+      : payload.mode === 'url' ? '需要你在浏览器里完成一步操作' : `请你填写表单：${payload.message || ''}`
+    addMsg('phase', `🙋 MCP ${payload.serverName} ${what}（见右侧 MCP 面板）`)
+    showTab('mcp')
+  }
+  if (name === 'mcp.auth_required') {
+    addMsg('phase', `🔐 MCP ${payload.serverName} 需要授权，请在右侧 MCP 面板点「打开授权页」`)
+    showTab('mcp')
+  }
+  if (name === 'mcp.sampling') {
+    addMsg('step', `🧠 MCP ${payload.serverName} 借用模型做一次补全${payload.tools?.length ? '（带工具：' + payload.tools.join(', ') + '）' : ''}`)
+  }
+  if (name === 'mcp.progress') {
+    const span = chat.querySelector(`[data-mcp-progress="${payload.serverName}:${payload.toolName}"]`)
+    const text = `⏳ ${payload.toolName} ${payload.progress}/${payload.total ?? '?'} ${payload.message ?? ''}`
+    if (span) span.textContent = text
+    else addMsg('step', text).dataset.mcpProgress = `${payload.serverName}:${payload.toolName}`
+  }
+  if (name === 'mcp.log') pushMcpLog(payload)
+  if (name === 'mcp.interaction' || name === 'mcp.interaction.settled' || name === 'mcp.status') refreshMcpPanel()
 
   const row = document.createElement('div')
   row.className = 'evt-row'
@@ -1046,7 +1437,7 @@ function formatDetail(name, p) {
       const outTok = p['gen_ai.usage.output_tokens']
       const dur = Math.round(p['gen_ai.client.operation.duration'])
       const ok = p.ok
-      const errPart = !ok && p.error ? `  ✗ ${p.error.type}: ${p.error.message.slice(0, 40)}` : ''
+      const errPart = !ok ? `  ✗ ${safeTelemetryError(p.error).slice(0, 80)}` : ''
       return `${op}  ${sys}  ${inTok ?? '—'}↓/${outTok ?? '—'}↑ tokens  ${dur}ms${errPart}`
     }
     case 'tool.call': {
@@ -1137,6 +1528,9 @@ function resetMetricsUI() {
   for (const id of ['sRuns','sRounds','sLlm','sTool','sIn','sOut']) {
     document.getElementById(id).textContent = '0'
   }
+  serverInfo.modelConfig = { ...(serverInfo.modelConfig || DEFAULT_MODEL_STATUS), observability: null }
+  renderModelObservability(null)
+  renderServerInfo()
 }
 
 /** 毫秒 → 人读字符串：<1s "523ms" · <60s "5.2s" · 否则 "2m18s" */
@@ -1183,7 +1577,7 @@ async function switchStrategy(strategy) {
     eventsEl.innerHTML = '<div class="empty">策略已切换 — 下一次发送即会展示新的事件流</div>'
     resetMetricsUI()
   } catch (err) {
-    addMsg('error', `切换策略失败: ${err.message}\n请确认已启动 Demo 服务器: OPENAI_API_KEY=sk-xxx node demo/server.js`)
+    addMsg('error', `切换策略失败: ${err.message}\n请确认 Demo 服务已启动，并已在服务端环境中配置所选供应商的凭据。`)
   }
 }
 
@@ -1191,14 +1585,16 @@ showWelcome()
 renderSummary()
 input.focus()
 
-// 页面加载时同步服务端当前策略、模型信息与 session 指标
+// 页面加载时同步服务端当前策略、模型信息与 session 指标。
+// 首次渲染的选择器仍以 OpenAI / OpenAI Chat Completions 为安全默认；服务端状态返回后再校准。
 fetch('/strategy').then(r => r.json()).then((s) => {
-  Object.assign(serverInfo, { strategy: s.strategy, provider: s.provider ?? null, model: s.model ?? null, vision: !!s.vision })
+  serverInfo.strategy = s.strategy || 'react'
+  applyModelStatus(s.modelConfig || s)
   document.getElementById('composerHint').textContent = s.vision ? '可粘贴或附加图片' : ''
-  renderServerInfo()
 }).catch(() => {})
-fetch('/metrics').then(r => r.json()).then(({ lastRun, session }) => {
+fetch('/metrics').then(r => r.json()).then(({ lastRun, session, modelStatus }) => {
   renderMetrics(lastRun, session)
+  if (modelStatus) applyModelStatus(modelStatus)
 }).catch(() => {})
 fetch('/context').then(r => r.json()).then(renderContextSnapshot).catch(() => {})
 
@@ -1207,6 +1603,176 @@ fetch('/context').then(r => r.json()).then(renderContextSnapshot).catch(() => {}
 // 只在发送期间轮询的话那条提问永远不会出现在界面上,而它正等着人回答。
 fetch('/agents').then(r => r.json()).then(renderSubagents).catch(() => {})
 setInterval(() => { if (!sending) refreshSubagents() }, 3000)
+
+// ============== MCP：贴配置即接入 + 待处理交互 ==============
+// 交互（服务端的表单 / 链接、破坏性工具确认）走和 subagent 提问同一条通道：
+// 页面轮询 /mcp-interactions，回答打到 /mcp-respond。
+let mcpInteractions = []
+let mcpLogsOpen = false
+const answeredInteractions = new Set()
+
+async function refreshMcpPanel() {
+  try {
+    const [statusRes, intRes] = await Promise.all([fetch('/mcp-status'), fetch('/mcp-interactions')])
+    const status = await statusRes.json()
+    const { pending } = await intRes.json()
+    serverInfo.mcp = status
+    mcpInteractions = pending || []
+    renderMcpPanel(status, mcpInteractions)
+    renderServerInfo()
+  } catch { /* server 未启动时静默 */ }
+}
+
+function renderMcpPanel(status, pending) {
+  const managed = status?.managed || []
+  const mounted = status?.connections || []
+  const summary = document.getElementById('mcpSummary')
+  const connected = managed.filter(m => m.status === 'connected').length + mounted.length
+  summary.textContent = connected ? String(connected) : ''
+  const box = document.getElementById('mcpServers')
+  const rows = []
+  for (const m of managed) {
+    const cls = m.status === 'connected' ? 'ok' : (m.status === 'auth_required' || m.status === 'reconnecting' || m.status === 'connecting' ? 'warn' : 'err')
+    const label = { connected: '已连接', auth_required: '需要授权', connecting: '连接中', reconnecting: '重连中', failed: '失败', disabled: '已禁用', closed: '已断开' }[m.status] || m.status
+    const bits = [`<span class="meta">${esc(m.transport || '')} · ${esc(label)}${m.toolCount ? ' · ' + m.toolCount + ' 个工具' : ''}</span>`]
+    if (m.status === 'failed' && m.error) bits.push(`<span class="meta">${esc(String(m.error).slice(0, 120))}</span>`)
+    if (m.authorizationUrl) bits.push(`<a href="${esc(m.authorizationUrl)}" target="_blank" rel="noopener">${m.pendingStepUp ? '追加授权' : '打开授权页'}</a>`)
+    rows.push(`<div class="mcp-server"><span class="dot ${cls}"></span><span class="name">${esc(m.name)}</span><span class="detail">${bits.join('')}<sl-button size="x-small" variant="text" data-name="${esc(m.name)}" onclick="removeMcpServer(this.dataset.name)">移除</sl-button></span></div>`)
+  }
+  for (const c of mounted) rows.push(`<div class="mcp-server"><span class="dot ok"></span><span class="name">${esc(c.name)}</span><span class="detail"><span class="meta">面板挂载 · ${c.toolCount} 个工具</span></span></div>`)
+  if (rows.length === 0) rows.push('<div class="sa-empty">还没有配置 MCP 服务端。<br>把 MCP Server README 里的 mcpServers 配置贴到下面，或点「填入示例」。</div>')
+  box.innerHTML = rows.join('')
+
+  // 待处理交互：只渲染还没答过的（答过的留在 answeredInteractions 里避免重复弹）。
+  const live = pending.filter(p => !answeredInteractions.has(p.id))
+  const el = document.getElementById('mcpInteractions')
+  el.innerHTML = live.map(p => p.kind === 'approval' ? renderApproval(p) : renderElicitation(p)).join('')
+}
+
+function renderApproval(p) {
+  const destructive = p.annotations?.destructiveHint !== false && p.annotations?.readOnlyHint !== true
+  return `<div class="mcp-interaction">
+    <div>⚠️ <b>${esc(p.serverName)}</b> 请求执行 <code>${esc(p.rawName || p.toolName)}</code>${destructive ? '（可能有破坏性）' : ''}</div>
+    <div class="args">${esc(JSON.stringify(p.args ?? {}, null, 2).slice(0, 800))}</div>
+    <div class="actions">
+      <sl-button size="small" variant="warning" onclick="respondMcp('${esc(p.id)}', {approved:true})">允许</sl-button>
+      <sl-button size="small" variant="text" onclick="respondMcp('${esc(p.id)}', {approved:false})">拒绝</sl-button>
+    </div></div>`
+}
+
+function renderElicitation(p) {
+  if (p.mode === 'url') {
+    return `<div class="mcp-interaction">
+      <div>🔗 <b>${esc(p.serverName)}</b> 需要在浏览器里完成一步操作</div>
+      <div>${esc(p.message || '')}</div>
+      <div class="actions">
+        <sl-button size="small" variant="primary" href="${esc(p.url)}" target="_blank">打开链接</sl-button>
+        <sl-button size="small" variant="text" onclick="respondMcp('${esc(p.id)}', {action:'accept'})">已完成</sl-button>
+        <sl-button size="small" variant="text" onclick="respondMcp('${esc(p.id)}', {action:'cancel'})">取消</sl-button>
+      </div></div>`
+  }
+  const props = p.requestedSchema?.properties || {}
+  const required = new Set(p.requestedSchema?.required || [])
+  const fields = Object.entries(props).map(([key, def]) => {
+    const label = `${esc(def.title || key)}${required.has(key) ? ' *' : ''}`
+    const help = def.description ? `<div class="meta" style="font-size:11px;color:var(--faint)">${esc(def.description)}</div>` : ''
+    if (def.type === 'boolean') {
+      return `<label style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-elicit="${esc(key)}" ${def.default === true ? 'checked' : ''}> ${label}</label>${help}`
+    }
+    if (Array.isArray(def.enum)) {
+      return `<div>${label}<sl-select size="small" data-elicit="${esc(key)}" value="${esc(def.default ?? def.enum[0])}">${def.enum.map((v, i) => `<sl-option value="${esc(v)}">${esc(def.enumNames?.[i] || v)}</sl-option>`).join('')}</sl-select></div>${help}`
+    }
+    if (def.type === 'number' || def.type === 'integer') {
+      return `<div>${label}<sl-input size="small" type="number" data-elicit="${esc(key)}" value="${esc(def.default ?? '')}"></sl-input></div>${help}`
+    }
+    return `<div>${label}<sl-input size="small" data-elicit="${esc(key)}" value="${esc(def.default ?? '')}"></sl-input></div>${help}`
+  }).join('')
+  return `<div class="mcp-interaction">
+    <div>📝 <b>${esc(p.serverName)}</b> 请你填写：${esc(p.message || '')}</div>
+    <div class="fields">${fields}</div>
+    <div class="actions">
+      <sl-button size="small" variant="primary" onclick="submitElicitation('${esc(p.id)}')">提交</sl-button>
+      <sl-button size="small" variant="text" onclick="respondMcp('${esc(p.id)}', {action:'decline'})">拒绝</sl-button>
+    </div></div>`
+}
+
+async function submitElicitation(id) {
+  const item = mcpInteractions.find(p => p.id === id)
+  const content = {}
+  document.querySelectorAll('#mcpInteractions [data-elicit]').forEach(el => {
+    const key = el.getAttribute('data-elicit')
+    const def = item?.requestedSchema?.properties?.[key]
+    if (el.type === 'checkbox') content[key] = el.checked
+    else if (def?.type === 'number' || def?.type === 'integer') content[key] = el.value === '' ? undefined : Number(el.value)
+    else content[key] = el.value
+  })
+  await respondMcp(id, { action: 'accept', content })
+}
+
+async function respondMcp(id, body) {
+  answeredInteractions.add(id)
+  renderMcpPanel(serverInfo.mcp, mcpInteractions)
+  try {
+    await fetch('/mcp-respond', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, ...body }) })
+  } catch (err) {
+    addMsg('error', '回答 MCP 交互失败：' + err.message)
+  }
+  refreshMcpPanel()
+}
+
+async function removeMcpServer(name) {
+  try {
+    const r = await (await fetch('/mcp-remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) })).json()
+    if (!r.ok) throw new Error(r.error || '移除失败')
+    addMsg('phase', `已移除 MCP 服务端 ${name}`)
+    refreshMcpPanel()
+  } catch (err) { addMsg('error', '移除失败：' + err.message) }
+}
+
+async function fillMcpSample() {
+  try {
+    const { readme } = await (await fetch('/mcp-sample-config')).json()
+    document.getElementById('mcpConfigInput').value = readme
+  } catch (err) { addMsg('error', '拿示例配置失败：' + err.message) }
+}
+
+async function applyMcpConfig() {
+  const input = document.getElementById('mcpConfigInput')
+  const text = input.value.trim()
+  if (!text) return
+  try {
+    const res = await fetch('/mcp-config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ config: text }) })
+    const r = await res.json()
+    if (!r.ok) {
+      addMsg('error', `接入失败：${r.error}${r.variables ? '（缺少变量：' + r.variables.join(', ') + '）' : ''}`)
+      return
+    }
+    const names = r.added.join(', ')
+    const states = (r.status || []).map(s => `${s.name}: ${s.status}`).join('，')
+    addMsg('phase', `🔌 已接入 ${names}（${states}）`)
+    for (const w of r.warnings || []) addMsg('phase', '⚠ ' + w)
+    input.value = ''
+    refreshMcpPanel()
+  } catch (err) { addMsg('error', '接入失败：' + err.message) }
+}
+
+function toggleMcpLogs() {
+  mcpLogsOpen = !mcpLogsOpen
+  document.getElementById('mcpLogs').style.display = mcpLogsOpen ? 'flex' : 'none'
+}
+
+function pushMcpLog(entry) {
+  if (!mcpLogsOpen) return
+  const el = document.getElementById('mcpLogs')
+  const line = document.createElement('div')
+  line.textContent = `${new Date(entry.at || Date.now()).toLocaleTimeString()} [${entry.serverName || 'mcp'}] ${entry.level || 'info'} ${typeof entry.data === 'string' ? entry.data : JSON.stringify(entry.data)}`
+  el.appendChild(line)
+  while (el.childElementCount > 50) el.firstChild.remove()
+  el.scrollTop = el.scrollHeight
+}
+
+refreshMcpPanel()
+setInterval(() => { if (!sending) refreshMcpPanel() }, 2500)
 
 // MCP 与 Skill 的挂载状态：放进设置抽屉的只读区，摘要栏里只显示一个计数。
 fetch('/mcp-status').then(r => r.json()).then((s) => {

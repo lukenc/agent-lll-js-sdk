@@ -1,55 +1,61 @@
 /**
- * MCP_Client — 状态机 + JSON-RPC 请求/响应多路复用器(骨架)
+ * MCP_Client —— 单个 MCP 服务端的会话:状态机 + 双向 JSON-RPC 多路复用。
  *
- * 本文件覆盖 tasks.md §6.1 – §6.6 的全部范围:
- *   - 构造函数 + 内部字段 + 只读 `state`
- *   - `_transitionTo` 状态迁移校验
- *   - transport 回调绑定(onMessage / onError / onClose)
- *   - `_sendRequest` / `_sendNotification` / `_onMessage` 核心多路复用
- *   - `close()` 幂等关闭路径
- *   - `_performHandshake` (initialize + initialized)
- *   - `listTools()` / `refreshTools()` + 分页
- *   - `Mcp_Tool_Def.execute` + CallToolResult 归一化
- *   - `notifications/tools/list_changed` / `notifications/cancelled` 等通知分派
+ * 状态机 `connecting → ready → closing → closed`(单向,非法迁移同步抛)。
  *
- * 设计参考:
- *   - design.md §Architecture 状态机图、§Architecture "JSON-RPC 多路复用"
- *   - design.md §Components `MCP_Client`、§Error Handling "错误路径组合表"
- *   - requirements.md 2.5, 6.2-6.4, 6.11-6.12, 7.1-7.7, 10.2-10.4
+ * 出站(client → server):
+ *   - 请求 / 通知多路复用(`_pending`,按 id 关联响应),超时、取消、进度;
+ *   - 握手 `initialize` + `notifications/initialized`,能力声明来自选项;
+ *   - tools(列表缓存 + 分页 + 命名空间化 + 结果归一化 + outputSchema 校验 + tasks)、
+ *     resources、prompts、completion、logging、ping、roots 变更通知。
  *
- * 与 transport 层的契约取 design §Architecture "传输契约"小节:
- *   `transport.send(message: JsonRpcMessage): Promise<void>` — 接收 **原生对象**,
- *   由 transport 内部调用 `codec.encode` 并在字节层附加 `\n` / HTTP body / SSE
- *   frame。因此 `_sendRequest` / `_sendNotification` 向 transport 传递原生
- *   JsonRpcMessage 对象,而 `codec.encode(msg)` 只被 client 当作"程序员 bug
- *   触发点"的 validation(断言 msg 结构合法,失败时同步抛 MCPProtocolError)。
+ * 入站(server → client):
+ *   - **请求**:`ping` / `roots/list` / `sampling/createMessage` / `elicitation/create`
+ *     交给对应处理器并回响应;没有处理器的方法回 `-32601`。早先的实现把它们当畸形消息
+ *     丢掉,服务端只能干等到超时。
+ *   - **通知**:列表变更、资源更新、日志、进度、`elicitation/complete`、任务状态,以及
+ *     `notifications/cancelled` —— 它取消的是**服务端发给我们的**请求(两个方向的 id 各自
+ *     编号),所以去中止对应的入站处理器,而不是我们自己的 pending 请求。
+ *
+ * 会话恢复:Streamable HTTP 传输报 `MCP_SESSION_EXPIRED`(会话 404)时,重新握手并把
+ * 失败的那条消息重发一次;期间其他消息排队等握手完成,资源订阅与日志级别随后恢复。
+ *
+ * 传输契约:`transport.send(message)` 收原生对象;`onMessage` / `onError` / `onClose`
+ * 注册回调;`close()` 幂等。
  */
 
-import { MCPClosedError, MCPProtocolError, MCPRequestError } from './errors.js'
+import { MCPAuthRequiredError, MCPClosedError, MCPProtocolError, MCPRequestError } from './errors.js'
 import { codec } from './codec.js'
 import { assignUniqueNames } from './namespace.js'
 import { normalizeCallToolResult } from './normalize.js'
+import { validateJsonSchema, formatSchemaErrors } from './json-schema.js'
 import {
   attachMcpToolMetadata,
   describeMcpToolForModel,
 } from './metadata.js'
 
-/**
- * JSON-RPC 超时沿用规范未分配区间中的保留值 `-32000`(Req 6.11)。
- * 构造 MCPRequestError 时用此 code 表达"非 server 下发的 timeout"。
- */
+/** 本地超时沿用 JSON-RPC 保留区间里的 -32000(Req 6.11)。 */
 const TIMEOUT_ERROR_CODE = -32000
 
-/**
- * 单向状态机的合法转换表。未列入的迁移组合一律视为实现 bug,在
- * `_transitionTo` 中同步抛错以 fail fast。
- *   connecting → ready | closed
- *   ready      → closing | closed
- *   closing    → closed
- *   closed     → (terminal)
- *
- * @see design.md §Architecture 状态机图、Req 7.6
- */
+/** 客户端认可的协议版本(最新在前)。服务端回其他版本时断开。 */
+export const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'])
+
+/** JSON-RPC / MCP 错误码。 */
+export const MCP_ERROR_CODES = Object.freeze({
+  PARSE_ERROR: -32700,
+  INVALID_REQUEST: -32600,
+  METHOD_NOT_FOUND: -32601,
+  INVALID_PARAMS: -32602,
+  INTERNAL_ERROR: -32603,
+  RESOURCE_NOT_FOUND: -32002,
+  URL_ELICITATION_REQUIRED: -32042,
+})
+
+/** RFC 5424 日志级别,由低到高。 */
+export const MCP_LOG_LEVELS = Object.freeze(['debug', 'info', 'notice', 'warning', 'error', 'critical', 'alert', 'emergency'])
+
+const TERMINAL_TASK_STATUSES = new Set(['completed', 'failed', 'cancelled'])
+
 const LEGAL_TRANSITIONS = Object.freeze({
   connecting: new Set(['ready', 'closed']),
   ready: new Set(['closing', 'closed']),
@@ -59,111 +65,93 @@ const LEGAL_TRANSITIONS = Object.freeze({
 
 /**
  * @typedef {object} PendingEntry
- * @property {number} id                   outgoing 请求的 JSON-RPC id
- * @property {string} method               请求方法名,供诊断与超时 message 使用
+ * @property {number} id
+ * @property {string} method
  * @property {(result: unknown) => void} resolve
  * @property {(err: Error) => void} reject
- * @property {ReturnType<typeof setTimeout> | null} timer  超时定时器句柄
- * @property {AbortSignal} [signal]        调用方传入的取消 signal
- * @property {() => void} [onAbort]        已注册到 signal 上的 abort 监听
- * @property {string} [toolName]           仅 tools/call 使用(填充 MCPRequestError.toolName)
+ * @property {ReturnType<typeof setTimeout> | null} timer
+ * @property {number} startedAt
+ * @property {number | undefined} timeoutMs
+ * @property {number | undefined} maxTotalTimeoutMs
+ * @property {boolean} resetOnProgress
+ * @property {AbortSignal} [signal]
+ * @property {() => void} [onAbort]
+ * @property {string} [toolName]
+ * @property {string | number} [progressToken]
+ * @property {boolean} [keepProgressListener]
  */
 
-/**
- * MCP Client — 单个 MCP_Server 的会话。
- *
- * 通过 `createMCPClient(options)` 工厂构造;不建议直接 `new`(工厂在
- * tasks 7.1 中会负责握手、错误路径汇聚与公开表面简化)。
- */
 export class MCP_Client {
   /**
-   * @param {{
-   *   transport: object,
-   *   serverName: string,
-   *   options?: {
-   *     clientInfo?: { name: string, version: string },
-   *     protocolVersion?: string,
-   *     requestTimeoutMs?: number,
-   *     signal?: AbortSignal,
-   *     onClose?: (reason?: object) => void,
-   *     onToolsChanged?: (tools: object[]) => void,
-   *   },
-   * }} params
+   * @param {{ transport: object, serverName: string, options?: object }} params
+   *   `options` 见 `createMCPClient` 的文档(index.js)。
    */
   constructor({ transport, serverName, options = {} } = {}) {
-    /** @type {object} 持有的 transport 实例(stdio/http/sse/自定义) */
     this._transport = transport
-
-    /** @type {string} 前缀化用的 server 名(通常已 sanitize) */
     this._serverName = String(serverName ?? '')
-
-    /** @type {object} 原始 options(含回调、超时、signal 等) */
     this._options = options ?? {}
-
-    /** @type {'connecting' | 'ready' | 'closing' | 'closed'} */
     this._state = 'connecting'
 
-    /**
-     * 下一条 outgoing 请求的 id。从 1 开始单调递增;Property 9 对"生命周期
-     * 内 id 两两不同"的断言依赖此字段永不回绕。
-     * @type {number}
-     */
+    /** 下一条出站请求 id,从 1 单调递增(生命周期内两两不同)。 */
     this._nextId = 1
-
-    /** @type {Map<number, PendingEntry>} JSON-RPC demux 表 */
+    /** @type {Map<number, PendingEntry>} */
     this._pending = new Map()
+    /** progressToken → { onProgress, pendingId? }。 */
+    this._progress = new Map()
+    this._nextProgressToken = 1
+    /** 入站请求 id → AbortController(服务端取消时中止处理器)。 */
+    this._inbound = new Map()
+    /** taskId → Set<() => void>:`notifications/tasks/status` 到达时提前唤醒轮询。 */
+    this._taskWaiters = new Map()
+    /** elicitationId → Set<() => void>:URL 模式完成通知。 */
+    this._elicitationWaiters = new Map()
+    /** 已订阅的资源 uri;会话恢复后重新订阅。 */
+    this._subscriptions = new Set()
+    /** 最近一次 `logging/setLevel` 的级别;会话恢复后重发。 */
+    this._logLevel = null
+    /** 会话恢复的进行中 Promise(单飞)。 */
+    this._recovering = null
+    this._keepaliveTimer = null
 
-    /** @type {object[] | null} listTools 缓存(task 6.4 填充) */
+    /** @type {object[] | null} */
     this._toolsCache = null
-
-    /** @type {Promise<object[]> | null} listTools 并发去抖(task 6.4 填充) */
+    /** @type {Promise<object[]> | null} */
     this._toolsPromise = null
-
-    /** @type {Promise<void> | null} close() 幂等返回(首次调用缓存此 promise) */
+    /** rawName → 服务端原始工具描述(callTool 要看 execution / outputSchema)。 */
+    this._descriptors = new Map()
+    /** @type {Promise<void> | null} */
     this._closePromise = null
 
-    /** @type {{ name: string, version: string } | null} 握手后填充(task 6.3) */
+    /** @type {{ name: string, version: string } | null} */
     this.serverInfo = null
-
-    /** @type {object | null} 握手后填充(task 6.3) */
+    /** @type {object | null} */
     this.serverCapabilities = null
-
-    /** @type {string | null} 握手后填充(task 6.3) */
+    /** @type {string | null} */
     this.instructions = null
+    /** @type {string | null} 协商出的协议版本 */
+    this.protocolVersion = null
+    /** 会话恢复次数(诊断用)。 */
+    this.sessionRecoveries = 0
 
-    // 绑定 transport 回调。这里用方法转发(而非直接传 this.xxx)是因为
-    // 未来 6.6 的 `_onNotification` 会扩展 `_onMessage` 的通知分派,
-    // 箭头函数闭包保证了拿到 new 出来的 this 而不是 transport 调用时的 this。
     transport.onMessage((msg) => this._onMessage(msg))
     transport.onError((err) => this._onTransportError(err))
     transport.onClose((reason) => this._handleTransportClose(reason))
   }
 
-  /**
-   * 只读状态。外部观察到的值永远是单向迁移链上的某一点,
-   * 不会回退(Req 7.6)。
-   * @returns {'connecting' | 'ready' | 'closing' | 'closed'}
-   */
+  /** @returns {'connecting' | 'ready' | 'closing' | 'closed'} */
   get state() {
     return this._state
   }
 
-  // ─────────────────────────────────────────────────────────────────────
-  // 状态机
-  // ─────────────────────────────────────────────────────────────────────
+  /** 命名空间前缀用的服务端名。 */
+  get serverName() {
+    return this._serverName
+  }
 
-  /**
-   * 强制校验的状态迁移。非法迁移同步抛 Error(视为实现 bug),
-   * 这让违反 Req 7.6 的代码在 test 阶段就暴露。
-   *
-   * @param {'connecting' | 'ready' | 'closing' | 'closed'} next
-   */
   _transitionTo(next) {
     const allowed = LEGAL_TRANSITIONS[this._state]
     if (!allowed || !allowed.has(next)) {
-      throw new Error(
-        `[mcp] illegal state transition: ${this._state} -> ${next}`
-      )
+      throw new Error(`[mcp] illegal state transition: ${this._state} -> ${next}`)
     }
     this._state = next
   }
@@ -173,64 +161,46 @@ export class MCP_Client {
   // ─────────────────────────────────────────────────────────────────────
 
   /**
-   * 发起一条 JSON-RPC 请求,返回解析后 `result` 的 Promise。
+   * 发一条 JSON-RPC 请求,resolve 为 `result`。
    *
-   * 行为摘要(详见 design §Architecture "JSON-RPC 多路复用"):
-   *   1. 入口按 state 分派,非 'ready' 立即 reject `MCPClosedError`;
-   *      例外:`opts.allowConnecting === true` 时允许在 'connecting' 阶段
-   *      发送(initialize 握手唯一用例,task 6.3)。
-   *   2. 若 `signal` 已 aborted,立即 reject `AbortError`,不占用 id。
-   *   3. 分配 `_nextId++`,构造 `{ jsonrpc, id, method, params? }`。
-   *   4. 调 `codec.encode(msg)` 做程序员 bug 断言(失败同步抛)。
-   *   5. 注册 `_pending` 条目 → 挂 `setTimeout` 超时 → 挂 `signal.abort`
-   *      监听 → 交给 `transport.send(msg)`。
-   *   6. 响应到达后由 `_onMessage` 走 `_pending.get(id)` 路径 settle。
+   * opts:
+   *   - `signal`:取消 → reject AbortError,并通知服务端 `notifications/cancelled`;
+   *   - `timeoutMs`:单次超时;配了进度时,每收到一次进度重新计时(`resetOnProgress`,
+   *     默认跟随 `options.resetTimeoutOnProgress`,缺省 true),但总时长不超过
+   *     `maxTotalTimeoutMs`(缺省 `options.maxTotalTimeoutMs`,再缺省 10 分钟);
+   *   - `onProgress`:带上 `_meta.progressToken`,进度通知回调到这里;
+   *   - `progressToken`:指定 token(tasks 需要跨请求复用);`keepProgressListener`:
+   *     请求结束后保留进度监听(由调用方负责删除);
+   *   - `toolName`:填进超时 / 错误的 `MCPRequestError.toolName`;
+   *   - `allowConnecting`:握手阶段专用;`duringRecovery`:会话恢复自身的请求。
    *
-   * 故障分支:
-   *   - 超时:reject `MCPRequestError({ code: -32000, message: 'timeout: <m>', toolName })`。
-   *   - signal abort:reject AbortError + fire-and-forget 发一条
-   *     `notifications/cancelled`(Req 6.12)。
-   *   - transport.send 抛错:reject `MCPClosedError({ cause })`,不主动
-   *     关闭(由 transport 自己的 onClose 路径收敛)。
-   *
-   * @template T
-   * @param {string} method
-   * @param {object | unknown[] | undefined} params
-   * @param {{
-   *   signal?: AbortSignal,
-   *   timeoutMs?: number,
-   *   toolName?: string,
-   *   allowConnecting?: boolean,
-   * }} [opts]
-   * @returns {Promise<T>}
+   * @returns {Promise<any>}
    */
   _sendRequest(method, params, opts = {}) {
-    const { signal, timeoutMs, toolName, allowConnecting = false } = opts
+    const { signal, timeoutMs, toolName, allowConnecting = false, onProgress } = opts
 
-    // State 检查 — 非 ready 立即拒绝(Req 7.7)。allowConnecting 专供 6.3
-    // 握手阶段:彼时 state === 'connecting',但 initialize 请求是唯一被
-    // 允许在此态发送的流量。
     if (this._state === 'closed' || this._state === 'closing') {
       return Promise.reject(new MCPClosedError('MCP client is closed'))
     }
     if (this._state === 'connecting' && !allowConnecting) {
-      return Promise.reject(
-        new MCPClosedError('MCP client is not ready')
-      )
+      return Promise.reject(new MCPClosedError('MCP client is not ready'))
     }
-
-    // 预检 signal:已 abort 则不占用 id、不触碰 transport。
     if (signal && signal.aborted) {
       return Promise.reject(makeAbortError())
     }
 
     const id = this._nextId++
-    /** @type {object} */
-    const msg = { jsonrpc: '2.0', id, method }
-    if (params !== undefined) msg.params = params
+    let finalParams = params
+    let progressToken
+    if (typeof onProgress === 'function') {
+      progressToken = opts.progressToken ?? id
+      const base = params && typeof params === 'object' && !Array.isArray(params) ? params : {}
+      finalParams = { ...base, _meta: { ...(base._meta ?? {}), progressToken } }
+    }
 
-    // 程序员 bug 断言:若客户端自己拼错了 msg 结构,同步暴露。生产路径
-    // 永远不会走到这里(encode 只做形状/jsonrpc 校验,不做业务语义校验)。
+    const msg = { jsonrpc: '2.0', id, method }
+    if (finalParams !== undefined) msg.params = finalParams
+    // 程序员 bug 断言:结构拼错时同步暴露。
     codec.encode(msg)
 
     return new Promise((resolve, reject) => {
@@ -241,390 +211,630 @@ export class MCP_Client {
         resolve,
         reject,
         timer: null,
+        startedAt: Date.now(),
+        timeoutMs,
+        maxTotalTimeoutMs: opts.maxTotalTimeoutMs ?? this._options.maxTotalTimeoutMs ?? 10 * 60 * 1000,
+        resetOnProgress: opts.resetOnProgress ?? this._options.resetTimeoutOnProgress ?? true,
         signal,
         onAbort: undefined,
         toolName,
+        progressToken,
+        keepProgressListener: opts.keepProgressListener === true,
       }
 
-      // 超时:单次 fire,清理 pending、clearTimer、detach signal listener。
-      if (typeof timeoutMs === 'number' && timeoutMs > 0) {
-        entry.timer = setTimeout(() => {
-          // 双检:可能在 timer fire 与 cleanup 之间被响应或 abort 抢先 settle。
-          if (!this._pending.has(id)) return
-          this._cleanupPending(entry)
-          reject(
-            new MCPRequestError(`timeout: ${method}`, {
-              code: TIMEOUT_ERROR_CODE,
-              toolName,
-            })
-          )
-        }, timeoutMs)
-      }
+      this._armTimeout(entry, timeoutMs)
 
-      // signal abort:reject + fire-and-forget cancel 通知(Req 6.12)。
       if (signal) {
         const onAbort = () => {
           if (!this._pending.has(id)) return
           this._cleanupPending(entry)
           reject(makeAbortError())
-          // 不 await — 规范语义是"通知服务端可以丢弃"而非"等待确认"。
-          // 失败也无所谓:transport 已断开时,send 会 reject;这里用 catch
-          // 吞掉避免未处理 rejection 告警。
-          this._sendNotification('notifications/cancelled', { requestId: id })
-            .catch(() => { /* 已尽力而为;忽略 */ })
+          this._notifyCancelled(id, 'aborted by client')
         }
         entry.onAbort = onAbort
-        try {
-          signal.addEventListener('abort', onAbort)
-        } catch {
-          // 非标准 AbortSignal 实现:忽略绑定失败,退化为"无 abort 支持"。
-        }
+        try { signal.addEventListener('abort', onAbort) } catch { /* 非标准 signal */ }
       }
 
+      if (progressToken !== undefined) {
+        this._progress.set(progressToken, { onProgress, pendingId: id })
+      }
       this._pending.set(id, entry)
-
-      // 交给 transport(可能同步返回 / 返回 Promise / 同步抛)。
-      // 用 Promise.resolve().then(...) 规一化:同步抛 → reject 分支。
-      Promise.resolve()
-        .then(() => this._transport.send(msg))
-        .catch((err) => {
-          // 如果此时 pending 已被响应 / 超时 / abort 抢先清理,则忽略。
-          if (!this._pending.has(id)) return
-          this._cleanupPending(entry)
-          reject(
-            new MCPClosedError('MCP client is closed', { cause: err })
-          )
-        })
+      this._dispatch(msg, entry, { duringRecovery: opts.duringRecovery === true })
     })
   }
 
   /**
-   * 发一条 JSON-RPC 通知(无 id、无响应)。
+   * 把请求交给传输;会话失效时恢复后重发一次。
+   */
+  _dispatch(msg, entry, { duringRecovery = false, recovered = false } = {}) {
+    const waitRecovery = !duringRecovery && this._recovering ? this._recovering.catch(() => {}) : null
+    Promise.resolve(waitRecovery)
+      .then(() => {
+        if (!this._pending.has(entry.id)) return undefined
+        return this._transport.send(msg)
+      })
+      .catch((err) => {
+        if (!this._pending.has(entry.id)) return
+        if (isSessionExpired(err) && !recovered && !duringRecovery) {
+          this._recoverSession().then(
+            () => {
+              if (this._pending.has(entry.id)) this._dispatch(msg, entry, { recovered: true })
+            },
+            (recErr) => {
+              if (!this._pending.has(entry.id)) return
+              this._cleanupPending(entry)
+              entry.reject(recErr instanceof MCPAuthRequiredError ? recErr : new MCPClosedError('MCP client is closed', { cause: recErr }))
+            },
+          )
+          return
+        }
+        this._cleanupPending(entry)
+        // 鉴权失败原样抛,宿主要拿 authorizationUrl;其他一律视为连接不可用。
+        entry.reject(err instanceof MCPAuthRequiredError ? err : new MCPClosedError('MCP client is closed', { cause: err }))
+      })
+  }
+
+  /** 给 pending 条目挂(或重挂)超时。 */
+  _armTimeout(entry, ms) {
+    if (entry.timer) {
+      clearTimeout(entry.timer)
+      entry.timer = null
+    }
+    if (typeof ms !== 'number' || ms <= 0) return
+    entry.timer = setTimeout(() => {
+      if (!this._pending.has(entry.id)) return
+      this._cleanupPending(entry)
+      entry.reject(new MCPRequestError(`timeout: ${entry.method}`, {
+        code: TIMEOUT_ERROR_CODE,
+        toolName: entry.toolName,
+      }))
+      // 规范:超时后应通知对方放弃该请求。
+      this._notifyCancelled(entry.id, 'request timed out')
+    }, ms)
+  }
+
+  _notifyCancelled(requestId, reason) {
+    if (this._state !== 'ready') return
+    this._sendNotification('notifications/cancelled', { requestId, reason }).catch(() => { /* 尽力而为 */ })
+  }
+
+  /**
+   * 发一条 JSON-RPC 通知(无 id、无响应)。会话失效时恢复后重发一次。
    *
-   * 通知不入 `_pending`,也不设置超时 / signal 监听;调用方负责决定是否
-   * `await` 返回值。若 transport.send 抛错,原样透出(不封装成
-   * MCPClosedError,让调用方自行判断)。
-   *
-   * @param {string} method
-   * @param {object | unknown[]} [params]
    * @returns {Promise<void>}
    */
-  _sendNotification(method, params) {
-    /** @type {object} */
+  _sendNotification(method, params, { duringRecovery = false } = {}) {
     const msg = { jsonrpc: '2.0', method }
     if (params !== undefined) msg.params = params
-    // 同 _sendRequest:codec.encode 仅做形状断言。
     codec.encode(msg)
-    return Promise.resolve(this._transport.send(msg))
+    const send = () => Promise.resolve(this._transport.send(msg))
+    const waitRecovery = !duringRecovery && this._recovering ? this._recovering.catch(() => {}) : null
+    return Promise.resolve(waitRecovery).then(send).catch((err) => {
+      if (isSessionExpired(err) && !duringRecovery) {
+        return this._recoverSession().then(send)
+      }
+      throw err
+    })
+  }
+
+  /** 发一条原始响应(回服务端的请求)。失败只告警。 */
+  _respond(message) {
+    try {
+      codec.encode(message)
+    } catch (err) {
+      console.warn('[mcp] failed to encode response:', err?.message ?? err)
+      return
+    }
+    Promise.resolve()
+      .then(() => this._transport.send(message))
+      .catch((err) => {
+        if (this._state === 'ready') console.warn('[mcp] failed to send response to server request:', err?.message ?? err)
+      })
   }
 
   // ─────────────────────────────────────────────────────────────────────
   // 入站:消息分派
   // ─────────────────────────────────────────────────────────────────────
 
-  /**
-   * transport.onMessage 入口。按 JSON-RPC 形状分三路:
-   *
-   *   1. 响应 (`id != null` 且含 `result`/`error`) — 查 `_pending` 派发。
-   *   2. 通知 (`method != null` 且 `id == null`) — 转 `_onNotification` 占位。
-   *   3. 其他 — warn 并丢弃(codec 层已经过滤了大部分畸形帧,这里兜底)。
-   *
-   * @param {object} msg
-   */
   _onMessage(msg) {
     if (msg === null || typeof msg !== 'object') {
       console.warn('[mcp] dropped malformed message')
       return
     }
 
-    const hasId = msg.id != null
+    const hasId = msg.id !== undefined && msg.id !== null
+    const hasMethod = typeof msg.method === 'string'
     const hasResult = Object.prototype.hasOwnProperty.call(msg, 'result')
     const hasError = Object.prototype.hasOwnProperty.call(msg, 'error')
 
-    // 响应路径
+    // 服务端发来的请求
+    if (hasMethod && hasId) {
+      this._onRequest(msg)
+      return
+    }
+
+    // 对我们请求的响应
     if (hasId && (hasResult || hasError)) {
       const entry = this._pending.get(msg.id)
       if (!entry) {
-        // 未知 id:可能是迟到的超时响应或流氓 server。只 warn,不关闭。
-        console.warn('[mcp] dropped response with unknown id:', msg.id)
+        // 迟到的超时响应 / 已取消请求的响应:规范允许,忽略即可。
         return
       }
       this._cleanupPending(entry)
       if (hasError && msg.error != null && typeof msg.error === 'object') {
-        // JSON-RPC error — 用 MCPRequestError 透传 code / data / toolName。
-        const err = new MCPRequestError(
-          String(msg.error.message ?? 'MCP request failed'),
-          {
-            code:
-              typeof msg.error.code === 'number' ? msg.error.code : 0,
-            data: msg.error.data,
-            toolName: entry.toolName,
-          }
-        )
-        entry.reject(err)
+        entry.reject(new MCPRequestError(String(msg.error.message ?? 'MCP request failed'), {
+          code: typeof msg.error.code === 'number' ? msg.error.code : 0,
+          data: msg.error.data,
+          toolName: entry.toolName,
+        }))
       } else {
         entry.resolve(msg.result)
       }
       return
     }
 
-    // 通知路径(id 缺失/为 null,且有 method)
-    if (typeof msg.method === 'string' && !hasId) {
+    if (hasMethod) {
       this._onNotification(msg)
       return
     }
 
-    // 其他:已通过 codec 的帧通常不会落在这里(codec 至少要求 jsonrpc 字段)。
     console.warn('[mcp] dropped malformed message')
   }
 
   /**
-   * 通知分派 — 实现 tasks.md §6.6:
-   *
-   *   - `notifications/tools/list_changed`(Req 4.8):清缓存并异步刷新;
-   *     刷新成功后调用 `options.onToolsChanged?(tools)`;失败仅 warn,
-   *     不影响 client 存活。
-   *   - `notifications/cancelled`(Req 6.12 反向):server 主动取消某个
-   *     在途请求。若命中 `_pending`,用 AbortError reject 对应 Promise 并
-   *     清理登记;未命中仅 warn(规范允许 server 对已 settle 的请求再发
-   *     cancel,此时我们没有任何可操作的状态)。
-   *   - 其他 method:silently ignore(规范允许 server 下发我们不识别的
-   *     notification,不应噪音化日志)。
-   *
-   * @param {object} msg  JsonRpcNotification 形状的对象
+   * 服务端 → 客户端请求。处理器签名 `(params, { signal, requestId, serverName })`。
+   * 被服务端取消(`notifications/cancelled`)后不再回响应(规范要求)。
    */
-  _onNotification(msg) {
-    const method = msg && typeof msg === 'object' ? msg.method : undefined
+  _onRequest(msg) {
+    const { id, method } = msg
+    const params = msg.params && typeof msg.params === 'object' ? msg.params : {}
+    const handler = this._requestHandler(method)
+    if (!handler) {
+      this._respond({
+        jsonrpc: '2.0',
+        id,
+        error: { code: MCP_ERROR_CODES.METHOD_NOT_FOUND, message: `Method not found: ${method}` },
+      })
+      return
+    }
 
-    if (method === 'notifications/tools/list_changed') {
-      // 先失效缓存,后触发异步刷新。刷新内部也会再置一次 `null`,冗余但无害。
-      this._toolsCache = null
-      // 不 await:notification 处理路径必须同步返回,刷新失败仅 warn。
-      this.refreshTools()
-        .then((tools) => {
-          const cb = this._options?.onToolsChanged
-          if (typeof cb === 'function') {
-            try {
-              cb(tools)
-            } catch (cbErr) {
-              console.warn('[mcp] options.onToolsChanged threw:', cbErr)
+    const controller = new AbortController()
+    this._inbound.set(id, controller)
+    Promise.resolve()
+      .then(() => handler(params, { signal: controller.signal, requestId: id, serverName: this._serverName }))
+      .then(
+        (result) => {
+          if (controller.signal.aborted) return
+          this._respond({ jsonrpc: '2.0', id, result: result ?? {} })
+        },
+        (err) => {
+          if (controller.signal.aborted) return
+          const error = {
+            code: typeof err?.code === 'number' ? err.code : MCP_ERROR_CODES.INTERNAL_ERROR,
+            message: String(err?.message ?? err ?? 'internal error'),
+          }
+          if (err && err.data !== undefined) error.data = err.data
+          this._respond({ jsonrpc: '2.0', id, error })
+        },
+      )
+      .finally(() => {
+        this._inbound.delete(id)
+      })
+  }
+
+  /** 按方法名取入站请求处理器;未声明对应能力时返回 null(→ -32601)。 */
+  _requestHandler(method) {
+    const o = this._options
+    switch (method) {
+      case 'ping':
+        return () => ({})
+      case 'roots/list':
+        if (o.roots === undefined) return null
+        return async () => ({ roots: await this._resolveRoots() })
+      case 'sampling/createMessage':
+        if (typeof o.sampling !== 'function') return null
+        return async (params, ctx) => {
+          if (Array.isArray(params.tools) || params.toolChoice !== undefined) {
+            if (!this._samplingSupportsTools()) {
+              throw requestError(MCP_ERROR_CODES.INVALID_PARAMS, 'client did not declare sampling.tools; tools / toolChoice are not allowed')
             }
           }
-        })
-        .catch((err) => {
-          console.warn('[mcp] refreshTools after list_changed failed:', err)
-        })
-      return
-    }
-
-    if (method === 'notifications/cancelled') {
-      const requestId = msg?.params?.requestId
-      const entry = requestId != null ? this._pending.get(requestId) : undefined
-      if (entry) {
-        this._cleanupPending(entry)
-        try {
-          entry.reject(makeAbortError())
-        } catch {
-          // reject 回调里抛的错忽略,不应打断后续消息分派
+          const result = await o.sampling(params, ctx)
+          if (!result || typeof result !== 'object' || result.content === undefined) {
+            throw requestError(MCP_ERROR_CODES.INTERNAL_ERROR, 'sampling handler returned no content')
+          }
+          return { role: 'assistant', model: 'unknown', ...result }
         }
-        return
-      }
-      console.warn(
-        '[mcp] notifications/cancelled for unknown request id:',
-        requestId
-      )
-      return
+      case 'elicitation/create':
+        if (typeof o.elicitation !== 'function') return null
+        return async (params, ctx) => {
+          const mode = params.mode ?? 'form'
+          if (!this._elicitationModes().includes(mode)) {
+            throw requestError(MCP_ERROR_CODES.INVALID_PARAMS, `elicitation mode "${mode}" is not supported by this client`)
+          }
+          const result = await o.elicitation({ ...params, mode }, ctx)
+          const action = result?.action
+          if (action !== 'accept' && action !== 'decline' && action !== 'cancel') {
+            throw requestError(MCP_ERROR_CODES.INTERNAL_ERROR, 'elicitation handler must return { action: "accept" | "decline" | "cancel" }')
+          }
+          if (mode === 'form' && action === 'accept') {
+            const content = result.content && typeof result.content === 'object' ? result.content : {}
+            if (params.requestedSchema) {
+              const check = validateJsonSchema(params.requestedSchema, content)
+              if (!check.valid) {
+                throw requestError(MCP_ERROR_CODES.INVALID_PARAMS, `elicitation response does not match requestedSchema: ${formatSchemaErrors(check.errors)}`)
+              }
+            }
+            return { action, content }
+          }
+          return { action }
+        }
+      default:
+        return null
     }
+  }
 
-    // 其他未识别的 notification 方法:silently ignore(规范允许)
+  _samplingSupportsTools() {
+    const s = this._options.sampling
+    return this._options.samplingTools === true || (typeof s === 'function' && s.supportsTools === true)
+  }
+
+  _elicitationModes() {
+    const e = this._options.elicitation
+    const modes = this._options.elicitationModes ?? (typeof e === 'function' ? e.modes : undefined) ?? ['form']
+    return Array.isArray(modes) ? modes : ['form']
+  }
+
+  async _resolveRoots() {
+    const raw = typeof this._options.roots === 'function' ? await this._options.roots() : this._options.roots
+    return normalizeRoots(raw)
+  }
+
+  /** 握手时声明的客户端能力:只声明真有处理器的那几项。 */
+  _buildCapabilities() {
+    const o = this._options
+    const caps = {}
+    if (o.roots !== undefined) caps.roots = { listChanged: true }
+    if (typeof o.sampling === 'function') {
+      caps.sampling = {}
+      if (this._samplingSupportsTools()) caps.sampling.tools = {}
+    }
+    if (typeof o.elicitation === 'function') {
+      caps.elicitation = {}
+      for (const mode of this._elicitationModes()) {
+        if (mode === 'form' || mode === 'url') caps.elicitation[mode] = {}
+      }
+    }
+    if (o.capabilities && typeof o.capabilities === 'object') {
+      // 宿主追加的实验性能力等;不覆盖上面按处理器推导出的项。
+      for (const [k, v] of Object.entries(o.capabilities)) {
+        if (!(k in caps)) caps[k] = v
+      }
+    }
+    return caps
   }
 
   /**
-   * transport.onError 入口。
-   *
-   * 按 design §Error Handling:只有 `kind === 'malformed_frame'` 在此 warn
-   * 并保持连接存活(Req 2.5);其他 kind(如 `transport_error`)由 transport
-   * 自己在捕获时再调 onClose,本 client 通过 `_handleTransportClose` 收敛。
-   *
-   * @param {{ kind?: string, cause?: unknown, message?: string }} err
+   * 通知分派。宿主回调抛错一律吞成 warn,不影响连接。
    */
+  _onNotification(msg) {
+    const method = msg.method
+    const params = msg.params && typeof msg.params === 'object' ? msg.params : {}
+    const o = this._options
+
+    switch (method) {
+      case 'notifications/cancelled': {
+        // 服务端取消它发给我们的请求:中止处理器,不回响应。
+        const controller = this._inbound.get(params.requestId)
+        if (controller) {
+          this._inbound.delete(params.requestId)
+          try { controller.abort(params.reason) } catch { controller.abort() }
+        }
+        break
+      }
+      case 'notifications/progress': {
+        const listener = this._progress.get(params.progressToken)
+        if (listener) {
+          safeCall(listener.onProgress, {
+            progress: params.progress,
+            total: params.total,
+            message: params.message,
+          })
+          const entry = listener.pendingId !== undefined ? this._pending.get(listener.pendingId) : undefined
+          if (entry && entry.resetOnProgress && typeof entry.timeoutMs === 'number' && entry.timeoutMs > 0) {
+            const elapsed = Date.now() - entry.startedAt
+            const remaining = entry.maxTotalTimeoutMs - elapsed
+            this._armTimeout(entry, Math.max(0, Math.min(entry.timeoutMs, remaining)))
+          }
+        }
+        break
+      }
+      case 'notifications/message':
+        safeCall(o.onLog, { ...params, serverName: this._serverName })
+        break
+      case 'notifications/tools/list_changed':
+        this._toolsCache = null
+        if (this._state === 'ready') {
+          this.refreshTools()
+            .then((tools) => safeCall(o.onToolsChanged, tools))
+            .catch((err) => console.warn('[mcp] refreshTools after list_changed failed:', err?.message ?? err))
+        }
+        break
+      case 'notifications/resources/list_changed':
+        safeCall(o.onResourcesChanged, { serverName: this._serverName })
+        break
+      case 'notifications/resources/updated':
+        safeCall(o.onResourceUpdated, { ...params, serverName: this._serverName })
+        break
+      case 'notifications/prompts/list_changed':
+        safeCall(o.onPromptsChanged, { serverName: this._serverName })
+        break
+      case 'notifications/elicitation/complete': {
+        const waiters = this._elicitationWaiters.get(params.elicitationId)
+        if (waiters) for (const w of waiters) w()
+        safeCall(o.onElicitationComplete, { ...params, serverName: this._serverName })
+        break
+      }
+      case 'notifications/tasks/status': {
+        const waiters = this._taskWaiters.get(params.taskId)
+        if (waiters) for (const w of waiters) w(params)
+        safeCall(o.onTaskStatus, { ...params, serverName: this._serverName })
+        break
+      }
+      default:
+        // 规范允许服务端发我们不认识的通知;安静忽略。
+        break
+    }
+    safeCall(o.onNotification, msg)
+  }
+
   _onTransportError(err) {
     if (err !== null && typeof err === 'object' && err.kind === 'malformed_frame') {
       console.warn('[mcp] malformed frame from transport; continuing')
-      return
     }
-    // 其余情形:当前不主动处理。transport 约定会随后触发 onClose,由
-    // `_handleTransportClose` 做 pending 清理与用户回调调用。
+    // 其他错误:传输会随后触发 onClose(或已在 send 的返回值里报告)。
   }
 
-  /**
-   * transport.onClose 入口(远端/底层主动断开)。
-   *
-   * 语义区分(Req 7.4 / 7.5):
-   *   - 本方法处理 **transport-initiated** 关闭。
-   *   - 显式 `client.close()` 路径不走这里,而是走 `close()` 方法,两条
-   *     路径都会把 `_pending` 清空并最终落在 `state === 'closed'`。
-   *
-   * `_options.onClose` 用户回调只在 **transport-initiated** 场景触发;
-   * 显式 close 不回调(避免调用方对自己发起的动作收到"被动关闭"的误导)。
-   *
-   * @param {object} [reason] 来自 transport 的 `{ code?, signal?, kind?, cause? }` 或等价结构
-   */
+  /** 传输主动断开(远端退出 / 网络断)。显式 close() 不走这里。 */
   _handleTransportClose(reason) {
     if (this._state === 'closed') return
-
     this._transitionTo('closed')
+    this._stopKeepalive()
+    this._abortInbound()
 
     const err = new MCPClosedError('MCP client is closed', {
       reason: typeof reason?.kind === 'string' ? reason.kind : undefined,
       cause: reason?.cause ?? reason,
     })
     this._rejectAllPending(err)
-
-    // 用户回调出错不应污染 client 状态 — 全部吞到 console.warn。
-    const cb = this._options?.onClose
-    if (typeof cb === 'function') {
-      try {
-        cb(reason)
-      } catch (cbErr) {
-        console.warn('[mcp] options.onClose threw:', cbErr)
-      }
-    }
+    safeCall(this._options?.onClose, reason)
   }
 
   // ─────────────────────────────────────────────────────────────────────
-  // 握手
+  // 握手与会话恢复
   // ─────────────────────────────────────────────────────────────────────
 
+  _initializeParams() {
+    return {
+      protocolVersion: this._options.protocolVersion,
+      clientInfo: this._options.clientInfo,
+      capabilities: this._buildCapabilities(),
+    }
+  }
+
+  /** 校验并落地 initialize 结果;版本不在支持列表里抛 MCPProtocolError。 */
+  _applyInitializeResult(result) {
+    const serverVersion = result?.protocolVersion
+    const supported = new Set([...SUPPORTED_PROTOCOL_VERSIONS, this._options.protocolVersion].filter(Boolean))
+    if (typeof serverVersion !== 'string' || !supported.has(serverVersion)) {
+      throw new MCPProtocolError('MCP protocol version mismatch', {
+        kind: 'protocol_version_mismatch',
+        detail: {
+          expected: this._options.protocolVersion,
+          actual: typeof serverVersion === 'string' ? serverVersion : undefined,
+          supported: [...supported],
+        },
+      })
+    }
+    this.protocolVersion = serverVersion
+    this.serverInfo = result.serverInfo ?? null
+    this.serverCapabilities = result.capabilities ?? null
+    this.instructions = typeof result.instructions === 'string' ? result.instructions : null
+  }
+
   /**
-   * 执行 MCP 握手 — `initialize` 请求 + `notifications/initialized` 通知。
-   *
-   * 调用约定:工厂函数 `createMCPClient` 在构造 MCP_Client 之后、把 client
-   * 暴露给调用方之前调用本方法。入口态必须是 `'connecting'`;成功返回后 state
-   * 变为 `'ready'`;失败路径内部已完成 transport.close() 与 state→'closed' 的
-   * 收敛,并透明重抛最终错误(可能为 MCPProtocolError / AbortError / 其他)。
-   *
-   * 错误归一化(按 design §Error Handling "createMCPClient 入口"分支):
-   *   - MCPRequestError.code === -32000(超时) → 替换为
-   *     `MCPProtocolError({ kind: 'initialize_timeout' })`,丢弃 toolName 等
-   *     请求级字段(握手不属于任何工具)。
-   *   - 其他 MCPRequestError(server 下发 JSON-RPC error) → 替换为
-   *     `MCPProtocolError({ kind: 'initialize_error', detail: { code, message, data } })`,
-   *     把原始 JSON-RPC 错误要素压入 detail 方便调用方诊断。
-   *   - AbortError(signal abort) → 原样透出,不包裹。
-   *   - 其他 Error(transport.send 抛 / 连接类 MCPClosedError 等) → 原样透出。
-   *
-   * 无论走到哪一条错误分支,`_transport.close()` 都会被触发(失败被吞),随后
-   * 若 state 尚未落在 'closed' 就迁移到 'closed';这条"无条件收敛到 closed"
-   * 路径保证 pending 请求(此阶段理论上只有一条 initialize)被 `_handleTransportClose`
-   * 或 `close()` 之一清理掉,调用方永远不会观察到"握手失败但 state 仍 connecting"
-   * 的泄漏态。
-   *
-   * @returns {Promise<void>}
-   * @see Requirements 3.1, 3.2, 3.3, 3.4, 3.5, 3.6
+   * initialize + initialized。失败时关闭传输、状态落到 closed,并把请求级错误翻成
+   * 协议级错误(超时 → `initialize_timeout`,服务端 error → `initialize_error`);
+   * AbortError / MCPClosedError / MCPAuthRequiredError 原样抛。
    */
   async _performHandshake() {
     try {
-      /** @type {any} */
-      const result = await this._sendRequest(
-        'initialize',
-        {
-          protocolVersion: this._options.protocolVersion,
-          clientInfo: this._options.clientInfo,
-          capabilities: {},
-        },
-        {
-          allowConnecting: true,
-          timeoutMs: this._options.requestTimeoutMs,
-          signal: this._options.signal,
-        }
-      )
-
-      // Req 3.3:protocolVersion 兼容性检查。MCP 规范允许 server 返回它支持的
-      // 最高版本;只要 server 返回了一个合法的版本字符串,我们就接受(向后兼容)。
-      // 只有 server 完全不返回 protocolVersion 时才视为不兼容。
-      const serverVersion = result?.protocolVersion
-      if (!serverVersion) {
-        throw new MCPProtocolError('MCP protocol version mismatch', {
-          kind: 'protocol_version_mismatch',
-          detail: {
-            expected: this._options.protocolVersion,
-            actual: serverVersion,
-          },
-        })
-      }
-
-      // Req 3.2:保存服务端元数据供后续调用方读取。
-      this.serverInfo = result.serverInfo ?? null
-      this.serverCapabilities = result.capabilities ?? null
-      this.instructions = result.instructions ?? null
-
-      // Req 3.4:完成握手礼节。失败会让下面 await 抛错,走 catch 收敛。
-      await this._sendNotification('notifications/initialized')
-
+      const result = await this._sendRequest('initialize', this._initializeParams(), {
+        allowConnecting: true,
+        timeoutMs: this._options.requestTimeoutMs,
+        signal: this._options.signal,
+      })
+      this._applyInitializeResult(result)
+      await this._sendNotification('notifications/initialized', undefined, { duringRecovery: true })
       this._transitionTo('ready')
     } catch (err) {
-      // 错误归一化 —— 把请求级错误语义翻译成协议级错误语义(Req 3.5 / 3.6)。
       let finalErr = err
       if (err instanceof MCPRequestError) {
-        if (err.code === TIMEOUT_ERROR_CODE) {
-          finalErr = new MCPProtocolError('initialize timeout', {
-            kind: 'initialize_timeout',
-          })
-        } else {
-          finalErr = new MCPProtocolError('initialize error', {
+        finalErr = err.code === TIMEOUT_ERROR_CODE
+          ? new MCPProtocolError('initialize timeout', { kind: 'initialize_timeout' })
+          : new MCPProtocolError('initialize error', {
             kind: 'initialize_error',
-            detail: {
-              code: err.code,
-              message: err.message,
-              data: err.data,
-            },
+            detail: { code: err.code, message: err.message, data: err.data },
           })
-        }
       }
-      // AbortError / MCPClosedError / MCPProtocolError(已被上游构造好的)
-      // 其他一切 Error 直接原样透出,不二次包装。
-
-      // 无条件收敛到 closed 态:transport.close 失败被吞(我们正在拆除会话,
-      // 对失败根因没有可操作路径)。
       await this._transport.close().catch(() => { /* ignore */ })
-      if (this._state !== 'closed') {
-        this._transitionTo('closed')
-      }
-
+      if (this._state !== 'closed') this._transitionTo('closed')
       throw finalErr
+    }
+
+    // 握手后的可选动作:都不影响连接可用性。
+    if (this._options.logLevel && this.serverCapabilities?.logging) {
+      this.setLoggingLevel(this._options.logLevel).catch((err) => {
+        console.warn('[mcp] logging/setLevel failed:', err?.message ?? err)
+      })
+    }
+    this._startKeepalive()
+  }
+
+  /**
+   * 会话失效后重新握手(单飞)。成功后恢复资源订阅与日志级别。
+   *
+   * @returns {Promise<void>}
+   */
+  _recoverSession() {
+    if (this._recovering) return this._recovering
+    this._recovering = (async () => {
+      const result = await this._sendRequest('initialize', this._initializeParams(), {
+        timeoutMs: this._options.requestTimeoutMs,
+        duringRecovery: true,
+      })
+      this._applyInitializeResult(result)
+      await this._sendNotification('notifications/initialized', undefined, { duringRecovery: true })
+      this.sessionRecoveries++
+      for (const uri of this._subscriptions) {
+        await this._sendRequest('resources/subscribe', { uri }, {
+          timeoutMs: this._options.requestTimeoutMs,
+          duringRecovery: true,
+        }).catch(() => { /* 订阅恢复失败不阻断 */ })
+      }
+      if (this._logLevel) {
+        await this._sendRequest('logging/setLevel', { level: this._logLevel }, {
+          timeoutMs: this._options.requestTimeoutMs,
+          duringRecovery: true,
+        }).catch(() => {})
+      }
+    })().finally(() => {
+      this._recovering = null
+    })
+    return this._recovering
+  }
+
+  // ─────────────────────────────────────────────────────────────────────
+  // 心跳
+  // ─────────────────────────────────────────────────────────────────────
+
+  /** `pingIntervalMs > 0` 时定期 ping;连续两次失败视为连接已死,关闭传输。 */
+  _startKeepalive() {
+    const interval = this._options.pingIntervalMs
+    if (typeof interval !== 'number' || interval <= 0 || this._keepaliveTimer) return
+    let failures = 0
+    this._keepaliveTimer = setInterval(() => {
+      if (this._state !== 'ready') return
+      this.ping({ timeoutMs: Math.min(interval, this._options.requestTimeoutMs ?? interval) })
+        .then(() => { failures = 0 })
+        .catch(() => {
+          failures++
+          if (failures >= 2 && this._state === 'ready') {
+            this._transport.close().catch(() => {})
+            this._handleTransportClose({ kind: 'ping_timeout' })
+          }
+        })
+    }, interval)
+    this._keepaliveTimer.unref?.()
+  }
+
+  _stopKeepalive() {
+    if (this._keepaliveTimer) {
+      clearInterval(this._keepaliveTimer)
+      this._keepaliveTimer = null
     }
   }
 
   // ─────────────────────────────────────────────────────────────────────
-  // 工具列表与调用
+  // 通用请求入口
+  // ─────────────────────────────────────────────────────────────────────
+
+  _assertReady() {
+    if (this._state !== 'ready') throw new MCPClosedError('MCP client is not ready')
+  }
+
+  /** 服务端没声明的能力不发请求,给出明确错误。`path` 形如 `'resources.subscribe'`。 */
+  _requireCapability(path) {
+    let node = this.serverCapabilities
+    for (const key of path.split('.')) {
+      node = node && typeof node === 'object' ? node[key] : undefined
+    }
+    if (node === undefined || node === null || node === false) {
+      throw new MCPProtocolError(`MCP server "${this._serverName}" does not support ${path}`, {
+        kind: 'capability_not_supported',
+        detail: { capability: path },
+      })
+    }
+  }
+
+  /**
+   * 发任意请求(扩展方法 / 尚未封装的方法)。
+   *
+   * @param {string} method
+   * @param {object} [params]
+   * @param {{ signal?: AbortSignal, timeoutMs?: number, onProgress?: Function }} [opts]
+   */
+  async request(method, params, opts = {}) {
+    this._assertReady()
+    return this._sendRequest(method, params, {
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs ?? this._options.requestTimeoutMs,
+      onProgress: opts.onProgress,
+    })
+  }
+
+  /** 发任意通知。 */
+  async notify(method, params) {
+    this._assertReady()
+    return this._sendNotification(method, params)
+  }
+
+  /** 自动翻页,返回 `key` 下的全部条目。 */
+  async _paginate(method, key, opts = {}) {
+    this._assertReady()
+    const out = []
+    let cursor
+    for (let page = 0; page < 1000; page++) {
+      const params = cursor === undefined ? undefined : { cursor }
+      const result = await this._sendRequest(method, params, {
+        timeoutMs: this._options.requestTimeoutMs,
+        signal: opts.signal ?? this._options.signal,
+      })
+      if (result && Array.isArray(result[key])) out.push(...result[key])
+      if (result && typeof result.nextCursor === 'string' && result.nextCursor.length > 0) {
+        cursor = result.nextCursor
+        continue
+      }
+      break
+    }
+    return out
+  }
+
+  /** 主动 ping,resolve 为往返毫秒数。 */
+  async ping(opts = {}) {
+    this._assertReady()
+    const started = Date.now()
+    await this._sendRequest('ping', undefined, {
+      timeoutMs: opts.timeoutMs ?? this._options.requestTimeoutMs,
+      signal: opts.signal,
+    })
+    return Date.now() - started
+  }
+
+  // ─────────────────────────────────────────────────────────────────────
+  // Tools
   // ─────────────────────────────────────────────────────────────────────
 
   /**
-   * 返回当前可用的 Mcp_Tool_Def 数组。
-   *
-   * 语义(Req 4.1 / 4.2 / 4.6 / 7.7):
-   *   - state !== 'ready' → reject `MCPClosedError`(不区分 connecting /
-   *     closing / closed;对调用方来说都是"暂不可用")。
-   *   - 已有 `_toolsCache` → 直接 resolve 该缓存(同一数组引用,调用方若
-   *     mutate 会污染缓存 —— 与 design 一致,调用方约定只读)。
-   *   - 已有 in-flight `_toolsPromise` → 返回同一 promise(Property 7 的
-   *     并发幂等语义,避免重复打 `tools/list`)。
-   *   - 都不满足 → 启动一次 `_fetchAndBuildTools`;完成后填 cache,
-   *     无论成功失败都把 `_toolsPromise` 置回 null 以允许后续重试。
-   *
+   * 当前可用的 Mcp_Tool_Def 数组(缓存;并发调用复用同一次请求)。
    * @returns {Promise<object[]>}
    */
   listTools() {
     if (this._state !== 'ready') {
       return Promise.reject(new MCPClosedError('MCP client is not ready'))
     }
-    if (this._toolsCache !== null) {
-      return Promise.resolve(this._toolsCache)
-    }
-    if (this._toolsPromise !== null) {
-      return this._toolsPromise
-    }
+    if (this._toolsCache !== null) return Promise.resolve(this._toolsCache)
+    if (this._toolsPromise !== null) return this._toolsPromise
     this._toolsPromise = this._fetchAndBuildTools()
       .then((tools) => {
         this._toolsCache = tools
@@ -636,20 +846,7 @@ export class MCP_Client {
     return this._toolsPromise
   }
 
-  /**
-   * 强制刷新工具列表,绕过任何 `_toolsCache`(Req 4.7)。
-   *
-   * 与 `listTools()` 的关键区别:
-   *   - 入口立即把 `_toolsCache` 置 null,保证即使并发 `listTools()` 也
-   *     不会拿到陈旧值。
-   *   - **不复用** `_toolsPromise` 的 in-flight 去抖 —— 每次 `refreshTools`
-   *     都是一次新的 fetch(Property 7 要求 M 次 refresh 产生 M 条
-   *     `tools/list` 请求)。
-   *   - 成功后写回 `_toolsCache`;失败**不**写回(保持 null 使后续
-   *     `listTools()` 自动重试)。
-   *
-   * @returns {Promise<object[]>}
-   */
+  /** 绕过缓存强制刷新;每次调用都发新的 `tools/list`。 */
   refreshTools() {
     if (this._state !== 'ready') {
       return Promise.reject(new MCPClosedError('MCP client is not ready'))
@@ -661,43 +858,18 @@ export class MCP_Client {
     })
   }
 
-  /**
-   * 真正发起 `tools/list` 请求并处理分页合并 + 去重命名 + Tool_Def 构造。
-   *
-   * 分页契约(Req 4.3):server 在响应里附 `nextCursor: string` 表示"还有更多
-   * 页",直到缺失该字段为止。我们把每页的 `result.tools` 原序 push 进
-   * `descriptors`,最终数组与 server 一次性返回全部工具时顺序一致 —— 这是
-   * Property 4 的基础不变式。
-   *
-   * 异常路径:
-   *   - 某一页 send 或响应失败 → 透传 `_sendRequest` 抛出的错误(MCPRequestError /
-   *     MCPClosedError 等),不做二次包装;调用方要么从 `listTools()` 拿到 reject,
-   *     要么从 `refreshTools()` 拿到 reject,语义一致。
-   *   - `result.tools` 缺失或非数组 → 当作"该页无新增",继续检查 nextCursor。
-   *     这是故意的容忍设计:server 可以发 `{ nextCursor: 'x' }` 做 prefetch / ping 式
-   *     响应,客户端不应因此爆炸。
-   *
-   * @returns {Promise<object[]>}  Mcp_Tool_Def[],顺序与 server 声明顺序一致
-   */
   async _fetchAndBuildTools() {
     const descriptors = []
-    let cursor = undefined
-
-    // 分页循环 —— while(true) + break 比 do-while 更清晰;cursor 一旦不是
-    // string 就退出,避免把 null / 空串 / 数字当作合法 cursor 再请求一轮。
+    let cursor
     while (true) {
       const params = cursor === undefined ? undefined : { cursor }
       const result = await this._sendRequest('tools/list', params, {
         timeoutMs: this._options.requestTimeoutMs,
         signal: this._options.signal,
       })
-
       if (result != null && Array.isArray(result.tools)) {
-        for (const descriptor of result.tools) {
-          descriptors.push(descriptor)
-        }
+        for (const descriptor of result.tools) descriptors.push(descriptor)
       }
-
       if (result != null && typeof result.nextCursor === 'string' && result.nextCursor.length > 0) {
         cursor = result.nextCursor
         continue
@@ -705,34 +877,14 @@ export class MCP_Client {
       break
     }
 
-    // 统一分配 namespaced name(含 sanitize + 长度裁剪 + _2/_3 去重后缀)。
+    this._descriptors = new Map(descriptors.filter((d) => d && typeof d.name === 'string').map((d) => [d.name, d]))
     const pairs = assignUniqueNames(this._serverName, descriptors)
-    return pairs.map(({ namespaced, descriptor }) =>
-      this._buildToolDef(namespaced, descriptor)
-    )
+    return pairs.map(({ namespaced, descriptor }) => this._buildToolDef(namespaced, descriptor))
   }
 
   /**
-   * 把单个 MCP_Tool_Descriptor 封装成 Agent Runtime 消费的 Mcp_Tool_Def。
-   *
-   * 形状(Req 4.4 / 4.5):
-   *   - `name`:已分配的 namespaced 名(`mcp__<server>__<tool>` 形态)
-   *   - `description`:descriptor.description + 官方 metadata 摘要,供 LLM 理解
-   *   - `parameters`:直接透传 descriptor.inputSchema(JSON Schema 对象)
-   *   - `execute`:闭包绑定 this,调用时走 `_executeTool(rawName, args, ctx)`;
-   *     因此若在 `listTools()` 后 client 变为 closed/closing,`execute` 会在
-   *     每次调用入口拿到最新 state 并立即 reject MCPClosedError。
-   *   - MCP 官方 Tool metadata: title / icons / outputSchema / execution /
-   *     annotations 作为非枚举属性暴露在 toolDef 上,方便 UI / 调度层读取,
-   *     但不污染 `Object.keys(toolDef)` / `formatToolsForOpenAI`。
-   *   - `_mcp`:非可枚举元数据,让 `JSON.stringify(toolDef)` 与
-   *     `formatToolsForOpenAI` 看不到原始对象;LLM 只通过 description 摘要
-   *     看到必要 metadata。
-   *     字段包含 serverName / rawName 以及上述官方 metadata。
-   *
-   * @param {string} namespaced
-   * @param {object} descriptor  MCP_Tool_Descriptor
-   * @returns {object}  Mcp_Tool_Def
+   * 单个 MCP 工具描述 → Agent 能直接用的 Tool_Def。
+   * 官方 metadata 以非枚举属性挂在 toolDef 上(不进 `Object.keys` / `formatToolsForOpenAI`)。
    */
   _buildToolDef(namespaced, descriptor) {
     const metadata = {
@@ -755,52 +907,365 @@ export class MCP_Client {
       parameters: descriptor.inputSchema,
       execute: (args, ctx) => this._executeTool(descriptor.name, args, ctx),
     }
-
     return attachMcpToolMetadata(toolDef, metadata)
   }
 
   /**
-   * `Mcp_Tool_Def.execute` 的真正实现 — 发 `tools/call` 并归一化响应。
+   * 调工具,返回**原始** CallToolResult。
    *
-   * 路径(design §Error Handling "execute(args, ctx)" 分支):
-   *   1. state !== 'ready' → reject MCPClosedError(不发任何流量)。
-   *   2. ctx.signal 已 aborted → reject AbortError(不发)(Req 6.12)。
-   *   3. 否则 `_sendRequest('tools/call', { name: rawName, arguments: args }, ...)`:
-   *      - 响应正常 → `normalizeCallToolResult(result, rawName)` 返回字符串,含图片时返回 contentResult;
-   *        包含 `isError === true` 分支 —— 归一化函数负责前置 `"Error from MCP tool "<rawName>": "`
-   *        前缀(Req 6.9),外层不抛异常,调用方拿到的是带前缀的字符串。
-   *      - 响应 JSON-RPC error → _sendRequest 已包装成 MCPRequestError(code / data /
-   *        toolName 完整),原样透出(Req 6.11)。
-   *      - 响应超时 → _sendRequest 已包装成 MCPRequestError(code: -32000, toolName),
-   *        原样透出。
-   *      - ctx.signal 途中 abort → _sendRequest 已 reject AbortError +
-   *        fire-and-forget 发 `notifications/cancelled`,原样透出。
+   * - 总是带进度 token:服务端报进度时按进度重置超时,长任务不会被固定超时误杀;
+   * - 工具声明 `execution.taskSupport: 'required'`(或 'optional' 且 `opts.task` /
+   *   `options.preferTasks`)且服务端支持 tasks 时,以 task 方式调用并轮询到结束,
+   *   返回最终结果(规范 2025-11-25,实验特性)。
    *
-   * @param {string} rawName  server 原始工具名(descriptor.name,未经 sanitize)
-   * @param {unknown} args    工具参数;透传给 JSON-RPC 的 `params.arguments`
-   * @param {{ signal?: AbortSignal } | undefined} [ctx]
+   * @param {string} name   服务端原始工具名
+   * @param {object} [args]
+   * @param {{ signal?: AbortSignal, onProgress?: Function, task?: boolean, timeoutMs?: number }} [opts]
+   * @returns {Promise<object>}
+   */
+  async callTool(name, args, opts = {}) {
+    this._assertReady()
+    if (opts.signal?.aborted) throw makeAbortError()
+
+    const descriptor = this._descriptors.get(name)
+    const taskSupport = descriptor?.execution?.taskSupport
+    const serverTasks = Boolean(this.serverCapabilities?.tasks?.requests?.tools?.call)
+    const useTask = serverTasks && (taskSupport === 'required'
+      || (taskSupport === 'optional' && (opts.task ?? this._options.preferTasks) === true))
+
+    const params = { name, arguments: args ?? {} }
+    if (useTask) {
+      params.task = typeof this._options.taskTtlMs === 'number' ? { ttl: this._options.taskTtlMs } : {}
+    }
+
+    const token = `progress-${this._nextProgressToken++}`
+    const globalProgress = this._options.onProgress
+    const onProgress = (p) => {
+      safeCall(opts.onProgress, p)
+      safeCall(globalProgress, { ...p, serverName: this._serverName, toolName: name })
+    }
+
+    try {
+      const result = await this._sendRequest('tools/call', params, {
+        signal: opts.signal,
+        timeoutMs: opts.timeoutMs ?? this._options.requestTimeoutMs,
+        toolName: name,
+        onProgress,
+        progressToken: token,
+        keepProgressListener: useTask,
+      })
+      if (isCreateTaskResult(result)) {
+        // task 期间的进度沿用同一个 token(规范:token 在 task 生命周期内有效)。
+        this._progress.set(token, { onProgress })
+        return await this._awaitTask(result.task, { signal: opts.signal, toolName: name })
+      }
+      return result
+    } finally {
+      this._progress.delete(token)
+    }
+  }
+
+  /**
+   * `Mcp_Tool_Def.execute` 的实现:callTool + outputSchema 校验 + 归一化。
+   * URL 模式 elicitation(`-32042`)在宿主支持时自动走一遍再重试,否则把链接交给模型转告用户。
+   *
    * @returns {Promise<string|object>}
    */
   async _executeTool(rawName, args, ctx = {}) {
     if (this._state !== 'ready') {
-      return Promise.reject(new MCPClosedError('MCP client is not ready'))
+      throw new MCPClosedError('MCP client is not ready')
     }
-    if (ctx?.signal?.aborted) {
-      return Promise.reject(makeAbortError())
-    }
+    if (ctx?.signal?.aborted) throw makeAbortError()
 
-    const result = await this._sendRequest(
-      'tools/call',
-      { name: rawName, arguments: args },
-      {
-        signal: ctx?.signal,
-        timeoutMs: this._options.requestTimeoutMs,
-        toolName: rawName,
+    let result
+    try {
+      result = await this.callTool(rawName, args, { signal: ctx?.signal, onProgress: ctx?.onProgress })
+    } catch (err) {
+      if (err instanceof MCPRequestError && err.code === MCP_ERROR_CODES.URL_ELICITATION_REQUIRED) {
+        const handled = await this._handleUrlElicitationRequired(err, ctx)
+        if (handled) {
+          result = await this.callTool(rawName, args, { signal: ctx?.signal, onProgress: ctx?.onProgress })
+        } else {
+          return describeUrlElicitations(rawName, err)
+        }
+      } else {
+        throw err
       }
-    )
+    }
 
-    // normalizeCallToolResult 内部处理 isError 前缀(Req 6.9);含白名单图片时返回 contentResult
+    const invalid = this._checkStructuredContent(rawName, result)
+    if (invalid) return invalid
     return normalizeCallToolResult(result, rawName)
+  }
+
+  /** 按工具的 outputSchema 校验 structuredContent;不合格返回给模型的错误文本。 */
+  _checkStructuredContent(rawName, result) {
+    if (this._options.validateStructuredContent === false) return null
+    const schema = this._descriptors.get(rawName)?.outputSchema
+    if (!schema || !result || result.isError === true) return null
+    if (result.structuredContent === undefined || result.structuredContent === null) {
+      return `Error from MCP tool "${rawName}": the tool declares an outputSchema but returned no structuredContent`
+    }
+    const check = validateJsonSchema(schema, result.structuredContent)
+    if (check.valid) return null
+    return `Error from MCP tool "${rawName}": structuredContent does not match the declared outputSchema (${formatSchemaErrors(check.errors)})`
+  }
+
+  /**
+   * 处理工具返回的 `-32042`:逐个把 URL 交给宿主的 elicitation 处理器,等服务端发
+   * `notifications/elicitation/complete`。全部完成返回 true(调用方重试工具)。
+   */
+  async _handleUrlElicitationRequired(err, ctx) {
+    const list = Array.isArray(err?.data?.elicitations) ? err.data.elicitations : []
+    if (list.length === 0 || typeof this._options.elicitation !== 'function' || !this._elicitationModes().includes('url')) {
+      return false
+    }
+    for (const item of list) {
+      if (!item || typeof item.url !== 'string') return false
+      const waitComplete = typeof item.elicitationId === 'string'
+        ? this.waitForElicitationComplete(item.elicitationId, { signal: ctx?.signal })
+        : Promise.resolve()
+      const res = await this._options.elicitation(
+        { mode: 'url', ...item },
+        { signal: ctx?.signal, requestId: null, serverName: this._serverName },
+      )
+      if (res?.action !== 'accept') return false
+      await waitComplete
+    }
+    return true
+  }
+
+  /**
+   * 等某个 URL 模式 elicitation 的完成通知。
+   *
+   * @param {string} elicitationId
+   * @param {{ signal?: AbortSignal, timeoutMs?: number }} [opts]
+   */
+  waitForElicitationComplete(elicitationId, opts = {}) {
+    const timeoutMs = opts.timeoutMs ?? 10 * 60 * 1000
+    return new Promise((resolve, reject) => {
+      let set = this._elicitationWaiters.get(elicitationId)
+      if (!set) {
+        set = new Set()
+        this._elicitationWaiters.set(elicitationId, set)
+      }
+      const cleanup = () => {
+        clearTimeout(timer)
+        set.delete(done)
+        if (set.size === 0) this._elicitationWaiters.delete(elicitationId)
+        opts.signal?.removeEventListener?.('abort', onAbort)
+      }
+      const done = () => { cleanup(); resolve() }
+      const onAbort = () => { cleanup(); reject(makeAbortError()) }
+      const timer = setTimeout(() => {
+        cleanup()
+        reject(new MCPRequestError(`timeout waiting for elicitation ${elicitationId}`, { code: TIMEOUT_ERROR_CODE }))
+      }, timeoutMs)
+      set.add(done)
+      opts.signal?.addEventListener?.('abort', onAbort, { once: true })
+    })
+  }
+
+  // ─────────────────────────────────────────────────────────────────────
+  // Tasks(2025-11-25,实验特性)
+  // ─────────────────────────────────────────────────────────────────────
+
+  /**
+   * 轮询 task 到终态(或 input_required),再取 `tasks/result`。
+   * 外部取消 → `tasks/cancel` 后抛 AbortError。
+   */
+  async _awaitTask(task, { signal, toolName } = {}) {
+    const taskId = task.taskId
+    const deadline = Date.now() + (this._options.taskTimeoutMs ?? 30 * 60 * 1000)
+    let current = task
+    const cancelRemote = () => {
+      this._sendRequest('tasks/cancel', { taskId }, { timeoutMs: this._options.requestTimeoutMs }).catch(() => {})
+    }
+
+    while (!TERMINAL_TASK_STATUSES.has(current.status) && current.status !== 'input_required') {
+      if (signal?.aborted) {
+        cancelRemote()
+        throw makeAbortError()
+      }
+      if (Date.now() > deadline) {
+        cancelRemote()
+        throw new MCPRequestError(`timeout: task ${taskId}`, { code: TIMEOUT_ERROR_CODE, toolName })
+      }
+      const interval = typeof current.pollInterval === 'number' && current.pollInterval > 0
+        ? current.pollInterval
+        : (this._options.taskPollIntervalMs ?? 1000)
+      const pushed = await this._waitTaskSignal(taskId, Math.min(interval, Math.max(0, deadline - Date.now())), signal)
+      if (signal?.aborted) {
+        cancelRemote()
+        throw makeAbortError()
+      }
+      current = pushed && typeof pushed.status === 'string' ? { ...current, ...pushed } : await this.getTask(taskId, { signal })
+    }
+
+    // 终态或 input_required 都去取结果:后者由服务端借 tasks/result 的流发来 elicitation /
+    // sampling 请求,处理完后同一个请求继续阻塞到任务结束。
+    return this._sendRequest('tasks/result', { taskId }, {
+      signal,
+      timeoutMs: Math.max(this._options.requestTimeoutMs ?? 60000, deadline - Date.now()),
+      toolName,
+    })
+  }
+
+  _waitTaskSignal(taskId, ms, signal) {
+    return new Promise((resolve) => {
+      let set = this._taskWaiters.get(taskId)
+      if (!set) {
+        set = new Set()
+        this._taskWaiters.set(taskId, set)
+      }
+      const finish = (value) => {
+        clearTimeout(timer)
+        set.delete(onStatus)
+        if (set.size === 0) this._taskWaiters.delete(taskId)
+        signal?.removeEventListener?.('abort', onAbort)
+        resolve(value)
+      }
+      const onStatus = (params) => finish(params)
+      const onAbort = () => finish(null)
+      const timer = setTimeout(() => finish(null), ms)
+      set.add(onStatus)
+      signal?.addEventListener?.('abort', onAbort, { once: true })
+    })
+  }
+
+  async getTask(taskId, opts = {}) {
+    this._assertReady()
+    return this._sendRequest('tasks/get', { taskId }, { signal: opts.signal, timeoutMs: this._options.requestTimeoutMs })
+  }
+
+  async getTaskResult(taskId, opts = {}) {
+    this._assertReady()
+    return this._sendRequest('tasks/result', { taskId }, { signal: opts.signal, timeoutMs: opts.timeoutMs ?? this._options.requestTimeoutMs })
+  }
+
+  async listTasks(opts = {}) {
+    this._requireCapability('tasks.list')
+    return this._paginate('tasks/list', 'tasks', opts)
+  }
+
+  async cancelTask(taskId, opts = {}) {
+    this._assertReady()
+    return this._sendRequest('tasks/cancel', { taskId }, { signal: opts.signal, timeoutMs: this._options.requestTimeoutMs })
+  }
+
+  // ─────────────────────────────────────────────────────────────────────
+  // Resources
+  // ─────────────────────────────────────────────────────────────────────
+
+  async listResources(opts = {}) {
+    this._assertReady()
+    this._requireCapability('resources')
+    return this._paginate('resources/list', 'resources', opts)
+  }
+
+  async listResourceTemplates(opts = {}) {
+    this._assertReady()
+    this._requireCapability('resources')
+    return this._paginate('resources/templates/list', 'resourceTemplates', opts)
+  }
+
+  /** @returns {Promise<{ contents: object[] }>} */
+  async readResource(uri, opts = {}) {
+    this._assertReady()
+    this._requireCapability('resources')
+    return this._sendRequest('resources/read', { uri: String(uri) }, {
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs ?? this._options.requestTimeoutMs,
+    })
+  }
+
+  async subscribeResource(uri, opts = {}) {
+    this._assertReady()
+    this._requireCapability('resources.subscribe')
+    await this._sendRequest('resources/subscribe', { uri: String(uri) }, {
+      signal: opts.signal,
+      timeoutMs: this._options.requestTimeoutMs,
+    })
+    this._subscriptions.add(String(uri))
+  }
+
+  async unsubscribeResource(uri, opts = {}) {
+    this._assertReady()
+    this._requireCapability('resources.subscribe')
+    this._subscriptions.delete(String(uri))
+    await this._sendRequest('resources/unsubscribe', { uri: String(uri) }, {
+      signal: opts.signal,
+      timeoutMs: this._options.requestTimeoutMs,
+    })
+  }
+
+  // ─────────────────────────────────────────────────────────────────────
+  // Prompts / completion / logging / roots
+  // ─────────────────────────────────────────────────────────────────────
+
+  async listPrompts(opts = {}) {
+    this._assertReady()
+    this._requireCapability('prompts')
+    return this._paginate('prompts/list', 'prompts', opts)
+  }
+
+  /**
+   * @param {string} name
+   * @param {Record<string, unknown>} [args]  值会转成字符串(规范要求 prompt 参数是字符串)
+   * @returns {Promise<{ description?: string, messages: object[] }>}
+   */
+  async getPrompt(name, args = {}, opts = {}) {
+    this._assertReady()
+    this._requireCapability('prompts')
+    const stringArgs = {}
+    for (const [k, v] of Object.entries(args ?? {})) {
+      if (v !== undefined && v !== null) stringArgs[k] = String(v)
+    }
+    return this._sendRequest('prompts/get', { name, arguments: stringArgs }, {
+      signal: opts.signal,
+      timeoutMs: this._options.requestTimeoutMs,
+    })
+  }
+
+  /**
+   * 参数补全。`ref` 为 `{ type: 'ref/prompt', name }` 或 `{ type: 'ref/resource', uri }`。
+   *
+   * @returns {Promise<{ values: string[], total?: number, hasMore?: boolean }>}
+   */
+  async complete(ref, argument, context, opts = {}) {
+    this._assertReady()
+    this._requireCapability('completions')
+    const params = { ref, argument }
+    if (context && typeof context === 'object') {
+      params.context = context.arguments ? context : { arguments: context }
+    }
+    const result = await this._sendRequest('completion/complete', params, {
+      signal: opts.signal,
+      timeoutMs: this._options.requestTimeoutMs,
+    })
+    return result?.completion ?? { values: [] }
+  }
+
+  async setLoggingLevel(level) {
+    this._assertReady()
+    this._requireCapability('logging')
+    if (!MCP_LOG_LEVELS.includes(level)) {
+      throw new TypeError(`setLoggingLevel: level must be one of ${MCP_LOG_LEVELS.join(', ')}`)
+    }
+    await this._sendRequest('logging/setLevel', { level }, { timeoutMs: this._options.requestTimeoutMs })
+    this._logLevel = level
+  }
+
+  /**
+   * 更新 roots 并通知服务端(`notifications/roots/list_changed`)。
+   * 只有握手时声明过 roots 能力(构造时给了 `roots`)才会发通知。
+   */
+  async setRoots(roots) {
+    const declared = this._options.roots !== undefined
+    this._options.roots = roots
+    if (declared && this._state === 'ready') {
+      await this._sendNotification('notifications/roots/list_changed')
+    }
   }
 
   // ─────────────────────────────────────────────────────────────────────
@@ -808,57 +1273,27 @@ export class MCP_Client {
   // ─────────────────────────────────────────────────────────────────────
 
   /**
-   * 关闭 client。幂等 — 多次调用返回同一 Promise(Req 7.3)。
-   *
-   * 状态迁移:
-   *   - `closed`   → 直接 resolve(Req 7.3 幂等)。
-   *   - `ready`    → 'closing' → transport.close() → 'closed'。
-   *   - `connecting` → (skip 'closing') → transport.close() → 'closed'。
-   *                   合法迁移表不允许 connecting → closing,所以从握手
-   *                   阶段取消时直接落在 closed。
-   *   - `closing`  → 第一次 close 的 `_closePromise` 缓存已命中,不会走到
-   *                   分支主体。此处留出兜底 early-return。
-   *
-   * 其他副作用:
-   *   - 立即 reject `_pending` 中所有在途请求(Req 7.2)。顺序上在 await
-   *     transport.close() 之前,保证调用方在同一 tick 观察到 rejection。
-   *   - 不调用 `_options.onClose` — 该回调专属 transport-initiated 场景
-   *     (见 `_handleTransportClose` 注释)。
-   *
-   * @returns {Promise<void>}
+   * 幂等关闭;同步 reject 全部在途请求,中止入站处理器。
+   * 不调用 `options.onClose`(那只用于传输主动断开)。
    */
   close() {
     if (this._closePromise) return this._closePromise
-
     if (this._state === 'closed') {
       this._closePromise = Promise.resolve()
       return this._closePromise
     }
+    if (this._state === 'ready') this._transitionTo('closing')
 
-    // 进入 closing(仅 ready 允许);connecting 保持不变直到最终 closed。
-    if (this._state === 'ready') {
-      this._transitionTo('closing')
-    }
-
-    // 同步 reject 所有在途请求,让调用方立即观察到失败。
-    const closedError = new MCPClosedError('MCP client is closed')
-    this._rejectAllPending(closedError)
+    this._stopKeepalive()
+    this._abortInbound()
+    this._rejectAllPending(new MCPClosedError('MCP client is closed'))
 
     this._closePromise = Promise.resolve()
       .then(() => this._transport.close())
-      .catch(() => {
-        // 主动关闭阶段的 transport.close 失败被吞:我们正在拆除会话,
-        // state 仍应落在 closed。失败的根因(如果有)由 transport 的
-        // onClose 事件已处理,或由调用方业务 telemetry 通过其他渠道观察。
-      })
+      .catch(() => { /* 正在拆除会话,失败无可操作 */ })
       .then(() => {
-        // 可能被 `_handleTransportClose` 抢先转到了 closed(竞态);两条
-        // 路径收敛到同一终态,此处幂等。
-        if (this._state !== 'closed') {
-          this._transitionTo('closed')
-        }
+        if (this._state !== 'closed') this._transitionTo('closed')
       })
-
     return this._closePromise
   }
 
@@ -866,74 +1301,105 @@ export class MCP_Client {
   // 内部工具
   // ─────────────────────────────────────────────────────────────────────
 
-  /**
-   * 清理单条 pending 条目:清 timer、detach abort listener、从 map 删除。
-   * 不 settle Promise — 调用方自行决定用哪个分支 resolve/reject。
-   *
-   * @param {PendingEntry} entry
-   */
   _cleanupPending(entry) {
-    if (entry.timer !== null && entry.timer !== undefined) {
+    if (entry.timer) {
       clearTimeout(entry.timer)
       entry.timer = null
     }
     if (entry.signal && entry.onAbort) {
-      try {
-        entry.signal.removeEventListener('abort', entry.onAbort)
-      } catch {
-        // 非标准 AbortSignal:移除失败忽略(不会阻碍 GC)。
-      }
+      try { entry.signal.removeEventListener('abort', entry.onAbort) } catch { /* ignore */ }
       entry.onAbort = undefined
+    }
+    if (entry.progressToken !== undefined && !entry.keepProgressListener) {
+      const listener = this._progress.get(entry.progressToken)
+      if (listener && listener.pendingId === entry.id) this._progress.delete(entry.progressToken)
     }
     this._pending.delete(entry.id)
   }
 
-  /**
-   * 一次性清空 `_pending` 并以 `reason` reject 所有条目。用于:
-   *   - 显式 `close()` 的首步;
-   *   - transport-initiated 关闭的 `_handleTransportClose`。
-   *
-   * 先快照再 clear 避免 reject 回调里同步再触发的清理操作污染迭代。
-   *
-   * @param {Error} reason
-   */
   _rejectAllPending(reason) {
     if (this._pending.size === 0) return
     const entries = Array.from(this._pending.values())
-    this._pending.clear()
     for (const entry of entries) {
-      if (entry.timer !== null && entry.timer !== undefined) {
-        clearTimeout(entry.timer)
-        entry.timer = null
-      }
-      if (entry.signal && entry.onAbort) {
-        try {
-          entry.signal.removeEventListener('abort', entry.onAbort)
-        } catch {
-          // ignore
-        }
-      }
-      try {
-        entry.reject(reason)
-      } catch {
-        // reject 回调里抛的错不应打断其他 pending 的清理。
-      }
+      this._cleanupPending(entry)
+      try { entry.reject(reason) } catch { /* ignore */ }
     }
+  }
+
+  _abortInbound() {
+    for (const controller of this._inbound.values()) {
+      try { controller.abort() } catch { /* ignore */ }
+    }
+    this._inbound.clear()
   }
 }
 
-/**
- * 构造一个 DOMException-风格的 AbortError,避免依赖 polyfill。
- *
- * Node 18+ 下 `new DOMException('aborted', 'AbortError')` 可用,但保持
- * "纯 Error + name 覆写"的形态以:
- *   (a) 避免跨运行时差异;
- *   (b) 与调用方常见 `err.name === 'AbortError'` 判定兼容。
- *
- * @returns {Error}
- */
+// ─────────────────────────────────────────────────────────────────────────────
+
 function makeAbortError() {
   const err = new Error('aborted')
   err.name = 'AbortError'
   return err
+}
+
+function requestError(code, message, data) {
+  const err = new Error(message)
+  err.code = code
+  if (data !== undefined) err.data = data
+  return err
+}
+
+function isSessionExpired(err) {
+  return Boolean(err) && err.code === 'MCP_SESSION_EXPIRED'
+}
+
+function isCreateTaskResult(result) {
+  return Boolean(result) && typeof result === 'object'
+    && result.task && typeof result.task === 'object' && typeof result.task.taskId === 'string'
+    && !Array.isArray(result.content)
+}
+
+function safeCall(fn, ...args) {
+  if (typeof fn !== 'function') return
+  try {
+    const r = fn(...args)
+    if (r && typeof r.catch === 'function') r.catch((err) => console.warn('[mcp] callback rejected:', err?.message ?? err))
+  } catch (err) {
+    console.warn('[mcp] callback threw:', err?.message ?? err)
+  }
+}
+
+/**
+ * roots 归一化:字符串当路径或 URI;绝对路径转成 `file://` URI(规范要求 file 协议)。
+ *
+ * @param {unknown} raw
+ * @returns {Array<{ uri: string, name?: string }>}
+ */
+export function normalizeRoots(raw) {
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : []
+  const out = []
+  for (const item of list) {
+    const root = typeof item === 'string' ? { uri: item } : item && typeof item === 'object' ? { ...item } : null
+    if (!root || typeof root.uri !== 'string' || root.uri.length === 0) continue
+    root.uri = toFileUri(root.uri)
+    out.push(root)
+  }
+  return out
+}
+
+function toFileUri(value) {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return value
+  let path = value.replace(/\\/g, '/')
+  if (/^[a-zA-Z]:\//.test(path)) path = '/' + path // Windows 盘符
+  return 'file://' + encodeURI(path).replace(/[?#]/g, encodeURIComponent)
+}
+
+/** 宿主不支持 URL 模式 elicitation 时,把链接写成给模型看的说明。 */
+function describeUrlElicitations(rawName, err) {
+  const list = Array.isArray(err?.data?.elicitations) ? err.data.elicitations : []
+  const lines = list
+    .filter((e) => e && typeof e.url === 'string')
+    .map((e) => `- ${e.message ? `${e.message}: ` : ''}${e.url}`)
+  return `Error from MCP tool "${rawName}": the user must complete an action in the browser before this tool can run.`
+    + (lines.length ? ` Ask the user to open:\n${lines.join('\n')}\nThen retry the tool.` : '')
 }

@@ -37,7 +37,7 @@ export class AgentHandle {
     this.parentAgentId = parentAgentId
     this.depth = depth
     this.nodeId = nodeId
-    /** @type {{ alias: string|null, model: string, apiKey: string, url: string }|null} */
+    /** @type {{ alias: string|null, model: string, apiKey: string, url: string, protocolTarget?: object }|null} */
     this.model = model
     this.isolation = isolation
 

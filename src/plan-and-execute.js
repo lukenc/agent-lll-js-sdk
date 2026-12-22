@@ -10,9 +10,15 @@
  * 支持自适应重规划：当某个步骤执行失败时，可重新规划剩余步骤。
  */
 
-import { syncChat, streamChat } from './llm-client.js'
-import { formatToolsForOpenAI, parseToolCalls, formatToolResult } from './tool.js'
-import { childContext, extractUsage, utf8ByteLength } from './telemetry.js'
+import { invokeModel, iterateModel } from './llm-client.js'
+import { createAbortError, throwIfSignalAborted } from './abort.js'
+import { formatToolResult } from './tool.js'
+import { createLocalFunctionTool, createModelRequestFromMessages } from './model-io/model-request.js'
+import { attachModelTurn } from './model-io/attach-turn.js'
+import { normalizeReasoningEffort } from './reasoning.js'
+import { childContext, utf8ByteLength } from './telemetry.js'
+import { createMainProtocolTarget } from './protocols/target.js'
+import { resolveProtocolAdapter } from './protocols/index.js'
 import { isContentResult, hasImage, contentText } from './content/parts.js'
 
 /** 计划步骤状态 */
@@ -25,8 +31,8 @@ export const StepStatus = {
 }
 
 /**
- * Zero-valued `Usage_Object` — matches the shape produced by
- * `extractUsage()` / `_sumUsage()` in telemetry/agent. Every field is a
+ * Zero-valued `Usage_Object` — matches the normalized shape consumed by
+ * telemetry/agent. Every field is a
  * number (no `null`) so callers can always sum into it without null-checks;
  * this is the per-step accumulator, not a direct provider echo.
  */
@@ -116,6 +122,9 @@ const DEFAULTS = {
  * @param {string} opts.url - LLM API URL
  * @param {string} opts.apiKey - API Key
  * @param {string} opts.model - 模型名称
+ * @param {'openai-chat-completions'|'anthropic-messages'} [opts.protocol='openai-chat-completions'] - 独立使用策略时的线协议
+ * @param {object} [opts.protocolOptions] - 由所选协议 adapter 独占解释的配置
+ * @param {{protocol:string,protocolOptions:object}} [opts.target] - Agent 内部传入的主 ProtocolTarget；优先于 protocol/protocolOptions
  * @param {number} [opts.temperature=0]
  * @param {import('./tool.js').ToolDef[]} [opts.tools=[]]
  * @param {number} [opts.maxPlanSteps=35]
@@ -123,8 +132,10 @@ const DEFAULTS = {
  * @param {number} [opts.maxReplanAttempts=2]
  * @param {number} [opts.planningTimeoutMs=120000]
  * @param {number} [opts.synthesisTimeoutMs=120000]
- * @param {boolean} [opts.useStreaming=false] - 使用流式 API 调用（浏览器端建议开启）
- * @param {boolean} [opts.validateStreamCompletion=true] - 透传给内部 streamChat
+ * @param {string} [opts.reasoningEffort] - 作为 `reasoning_effort` 发给 planner / step /
+ *   replan / synthesizer 的每次调用；未配置时不发（同 Agent 的同名选项）
+ * @param {boolean} [opts.useStreaming=false] - 使用内部流式模型调用（浏览器端建议开启）
+ * @param {boolean} [opts.validateStreamCompletion=true] - 透传给内部 iterateModel
  *   调用的流完整性校验开关（仅在 useStreaming 时生效）；对齐 Agent 的同名选项，
  *   使 plan_and_execute 策略下的 escape hatch 与 react 策略一致生效（Finding I-1）。
  * @param {function} [opts.onPhase] - (phase, message) => void
@@ -144,6 +155,13 @@ export class PlanAndExecuteStrategy {
     this.url = opts.url
     this.apiKey = opts.apiKey
     this.model = opts.model
+    const targetOptions = opts.target ?? {
+      ...(opts.protocol !== undefined ? { protocol: opts.protocol } : {}),
+      ...(opts.protocolOptions !== undefined ? { protocolOptions: opts.protocolOptions } : {}),
+    }
+    const targetAdapter = resolveProtocolAdapter(targetOptions.protocol)
+    this.target = createMainProtocolTarget(targetOptions, targetAdapter)
+    this._adapter = resolveProtocolAdapter(this.target.protocol)
     this.temperature = opts.temperature ?? 0
     this.tools = opts.tools ?? []
     this.maxPlanSteps = opts.maxPlanSteps ?? DEFAULTS.maxPlanSteps
@@ -155,6 +173,8 @@ export class PlanAndExecuteStrategy {
     this.validateStreamCompletion = opts.validateStreamCompletion ?? true
     /** @type {{ field: string, value: number }|null} 显式配置的输出上限；null = 不发该字段 */
     this.outputTokens = opts.outputTokens ?? null
+    /** 思考强度；undefined = 不发 `reasoning_effort` */
+    this.reasoningEffort = normalizeReasoningEffort(opts.reasoningEffort)
 
     // 回调 —— 统一经 safeCallback 包裹：应用侧回调抛异常（或异步 reject）
     // 不得打断 plan/step 主流程（与 Agent._safeHook 同一约定）。
@@ -216,7 +236,7 @@ export class PlanAndExecuteStrategy {
     let replanCount = 0
 
     for (let i = 0; i < plan.length; i++) {
-      signal?.throwIfAborted()
+      throwIfSignalAborted(signal)
       const step = plan[i]
 
       step.markInProgress()
@@ -312,7 +332,7 @@ export class PlanAndExecuteStrategy {
     yield { type: 'phase', phase: 'executing', message: '开始执行计划...' }
 
     for (let i = 0; i < plan.length; i++) {
-      signal?.throwIfAborted()
+      throwIfSignalAborted(signal)
       const step = plan[i]
       step.markInProgress()
       yield { type: 'step_start', index: step.index, description: step.description, step: snapshotStep(step) }
@@ -371,30 +391,76 @@ export class PlanAndExecuteStrategy {
   // ==================== Planning ====================
 
   /**
-   * 统一的 LLM 调用方法 — 根据 useStreaming 选择 syncChat 或 streamChat。
-   * streamChat 返回的格式与 syncChat 一致（已内部重构），因此调用方无需区分。
+   * 统一的协议中立模型调用入口。planner / step / replan / synthesizer
+   * 都只构造 ModelRequest 并消费 ModelTurnResult；供应商 wire 形状由 adapter
+   * 独占。流式模式会消费内部语义事件，直到唯一的 result 事件。
    *
    * `operationName` 用于派生 TelemetryContext 的 `gen_ai.operation.name`
    * 标签（`'plan.planner'` / `'plan.synthesizer'` / `'plan.replan'` /
    * `'plan.step'`）。当策略未收到 `telemetry`（`_rootCtx == null`），
    * `childContext` 返回 `null`，llm-client 自动降级为 no-op。
+   *
+   * @param {Array<object>} messages Canonical_Message 序列
+   * @param {AbortSignal|undefined} signal
+   * @param {string} operationName
+   * @param {{tools?: import('./tool.js').ToolDef[]}} [options]
+   * @returns {Promise<import('./model-io/model-result.js').ModelTurnResult>}
    */
-  async _callLlm(body, signal, operationName) {
-    if (this.outputTokens) body = { ...body, [this.outputTokens.field]: this.outputTokens.value }
+  async _callLlm(messages, signal, operationName, { tools = [] } = {}) {
+    const request = createModelRequestFromMessages({
+      model: this.model,
+      messages,
+      tools: tools.map(tool => createLocalFunctionTool(tool)),
+      generation: {
+        temperature: this.temperature,
+        ...(this.outputTokens ? { maxOutputTokens: this.outputTokens.value } : {}),
+        ...(this.reasoningEffort !== undefined
+          ? { reasoningEffort: this.reasoningEffort }
+          : {}),
+      },
+      target: this.target,
+      resolveAdapter: resolveProtocolAdapter,
+    })
     const ctx = childContext(this._rootCtx ?? null, operationName)
     const telemetry = ctx ? { ctx } : undefined
-    if (this.useStreaming) {
-      return streamChat({
-        url: this.url,
-        apiKey: this.apiKey,
-        body,
-        signal,
-        onDelta: () => {},
-        telemetry,
-        validateCompletion: this.validateStreamCompletion,
-      })
+    const runtime = {
+      canonicalMessages: messages,
+      ...(this.outputTokens ? { outputTokenField: this.outputTokens.field } : {}),
+      // Plan historically inserted tools before output/reasoning fields. The
+      // OpenAI adapter alone interprets this compatibility-only ordering hint;
+      // Plan still passes protocol-neutral tools and generation values.
+      ...(tools.length > 0 ? { compatibilityOrder: 'tools-before-generation' } : {}),
     }
-    return syncChat({ url: this.url, apiKey: this.apiKey, body, signal, telemetry })
+    const invocation = {
+      endpoint: { url: this.url, apiKey: this.apiKey },
+      target: this.target,
+      request,
+      signal,
+      telemetry,
+      runtime,
+    }
+
+    let result
+    if (this.useStreaming) {
+      for await (const event of iterateModel({
+        ...invocation,
+        validateCompletion: this.validateStreamCompletion,
+      })) {
+        if (event.type === 'result') result = event.result
+      }
+    } else {
+      result = await invokeModel(invocation)
+    }
+
+    // Preserve the historical Plan step failure for a structurally empty model
+    // response without inspecting any supplier wire object.
+    if (
+      !result
+      || (result.items.length === 0 && result.termination.kind === 'unknown')
+    ) {
+      throw new Error('Empty LLM response')
+    }
+    return result
   }
 
   async _generatePlan(userMessage, signal, history = []) {
@@ -423,23 +489,18 @@ export class PlanAndExecuteStrategy {
       '```\n\n' +
       'Output ONLY the JSON array, no other text.'
 
-    const body = {
-      model: this.model,
-      messages: [
-        { role: 'system', content: planPrompt },
-        ...history,
-        { role: 'user', content: userMessage },
-      ],
-      temperature: this.temperature,
-    }
+    const messages = [
+      { role: 'system', content: planPrompt },
+      ...history,
+      { role: 'user', content: userMessage },
+    ]
 
     try {
-      const response = await callWithTimeout(
-        () => this._callLlm(body, signal, 'plan.planner'),
+      const result = await callWithTimeout(
+        () => this._callLlm(messages, signal, 'plan.planner'),
         this.planningTimeoutMs,
       )
-      const content = response.choices?.[0]?.message?.content ?? ''
-      return parsePlan(content, this.maxPlanSteps)
+      return parsePlan(result.text, this.maxPlanSteps)
     } catch (err) {
       return []
     }
@@ -477,7 +538,6 @@ export class PlanAndExecuteStrategy {
    */
   async _reactLoop(userMessage, systemPrompt, maxRounds, signal, history = [], step = null) {
     const toolMap = Object.fromEntries(this.tools.map(t => [t.name, t]))
-    const openaiTools = this.tools.length > 0 ? formatToolsForOpenAI(this.tools) : undefined
 
     const messages = []
     if (systemPrompt) {
@@ -491,52 +551,49 @@ export class PlanAndExecuteStrategy {
     messages.push({ role: 'user', content: userMessage })
 
     for (let round = 0; round < maxRounds; round++) {
-      signal?.throwIfAborted()
+      throwIfSignalAborted(signal)
 
-      const body = {
-        model: this.model,
+      const turnResult = await this._callLlm(
         messages,
-        temperature: this.temperature,
-        ...(openaiTools ? { tools: openaiTools } : {}),
-      }
-
-      const response = await this._callLlm(body, signal, 'plan.step')
-      const message = response.choices?.[0]?.message
-      if (!message) throw new Error('Empty LLM response')
+        signal,
+        'plan.step',
+        { tools: this.tools },
+      )
+      const assistantEntry = attachModelTurn(turnResult, this._adapter)
 
       // Accumulate usage into the step trace (null-safe; see _addUsage).
       if (step) {
         step.rounds += 1
-        _addUsage(step.usage, extractUsage(response))
+        _addUsage(step.usage, turnResult.usage)
       }
 
-      const textContent = message.content ?? ''
-      const toolCalls = parseToolCalls(response)
+      const textContent = turnResult.text
+      // Preserve Plan's historical behavior of handling every normalized local
+      // call surfaced by the adapter; no supplier response object is parsed here.
+      const toolCalls = turnResult.toolCalls
 
       if (toolCalls.length === 0) {
-        // Capture the final assistant turn so the step's message trace ends
-        // with the same content the caller observes as `step.result`.
-        const finalAssistant = { role: 'assistant', content: textContent }
-        messages.push(finalAssistant)
+        // Capture the final adapter-projected assistant turn, including opaque
+        // ProviderState, so step trace memory uses the same generic attach path
+        // as Agent memory.
+        messages.push(assistantEntry)
         if (step) step.messages = messages.slice()
         return textContent
       }
 
-      // 添加 assistant 消息（含 tool_calls）
-      messages.push({
-        role: 'assistant',
-        content: textContent || null,
-        tool_calls: message.tool_calls,
-      })
+      // 添加 adapter 投影的 assistant 消息（含 tool_calls / reasoning / opaque state）。
+      messages.push(assistantEntry)
 
       // 执行工具并添加结果
       for (const call of toolCalls) {
+        throwIfSignalAborted(signal)
         const tool = toolMap[call.name]
         const toolStartPerf = _perfNow()
         let result
         /** @type {undefined | 'not_found' | 'truncated_args' | 'aborted' | 'exception' | 'unsupported_content'} */
         let errorKind
-        if (call._truncated && call._parseError) {
+        let cancellation = null
+        if (call.errorCode === 'truncated_arguments') {
           errorKind = 'truncated_args'
           result = `Error: Tool call "${call.name}" was truncated by the model (finish_reason=length). ` +
             `The arguments JSON is incomplete and could not be parsed. Please retry with shorter arguments.`
@@ -546,8 +603,12 @@ export class PlanAndExecuteStrategy {
         } else {
           try {
             result = await tool.execute(call.arguments, { signal })
+            throwIfSignalAborted(signal)
           } catch (err) {
-            errorKind = (err?.name === 'AbortError' || signal?.aborted)
+            cancellation = signal?.aborted
+              ? createAbortError(signal.reason ?? err)
+              : null
+            errorKind = (cancellation || err?.name === 'AbortError')
               ? 'aborted'
               : 'exception'
             // 防 `throw null` / 原始值打穿 catch 块（与 agent.js 同一约定）。
@@ -584,6 +645,8 @@ export class PlanAndExecuteStrategy {
           if (errorKind !== undefined) record.errorKind = errorKind
           step.toolCalls.push(record)
         }
+        if (cancellation) throw cancellation
+        throwIfSignalAborted(signal)
       }
     }
 
@@ -622,22 +685,17 @@ export class PlanAndExecuteStrategy {
       'Output ONLY a JSON array of remaining steps. Example:\n' +
       '[{"step": 1, "description": "..."}]'
 
-    const body = {
-      model: this.model,
-      messages: [
-        { role: 'system', content: 'You are a planning agent. Revise the execution plan based on completed and failed steps.' },
-        { role: 'user', content: replanPrompt },
-      ],
-      temperature: this.temperature,
-    }
+    const messages = [
+      { role: 'system', content: 'You are a planning agent. Revise the execution plan based on completed and failed steps.' },
+      { role: 'user', content: replanPrompt },
+    ]
 
     try {
-      const response = await callWithTimeout(
-        () => this._callLlm(body, signal, 'plan.replan'),
+      const result = await callWithTimeout(
+        () => this._callLlm(messages, signal, 'plan.replan'),
         this.planningTimeoutMs,
       )
-      const content = response.choices?.[0]?.message?.content ?? ''
-      const revisedSteps = parsePlan(content, this.maxPlanSteps)
+      const revisedSteps = parsePlan(result.text, this.maxPlanSteps)
       if (revisedSteps && revisedSteps.length > 0) {
         const startIndex = failedStepIndex + 1
         return revisedSteps.map((s, i) => new PlanStep(startIndex + i, s.description))
@@ -665,23 +723,18 @@ export class PlanAndExecuteStrategy {
       'incorporating the results from all completed steps and any relevant context from the ' +
       'prior conversation. Be concise but thorough.'
 
-    const body = {
-      model: this.model,
-      messages: [
-        { role: 'system', content: 'You are a helpful assistant. Synthesize the results of a multi-step execution plan into a final answer, using prior conversation turns as context when relevant.' },
-        ...history,
-        { role: 'user', content: synthesisPrompt },
-      ],
-      temperature: this.temperature,
-    }
+    const messages = [
+      { role: 'system', content: 'You are a helpful assistant. Synthesize the results of a multi-step execution plan into a final answer, using prior conversation turns as context when relevant.' },
+      ...history,
+      { role: 'user', content: synthesisPrompt },
+    ]
 
     try {
-      const response = await callWithTimeout(
-        () => this._callLlm(body, signal, 'plan.synthesizer'),
+      const result = await callWithTimeout(
+        () => this._callLlm(messages, signal, 'plan.synthesizer'),
         this.synthesisTimeoutMs,
       )
-      const content = response.choices?.[0]?.message?.content ?? ''
-      return content || fallback
+      return result.text || fallback
     } catch (err) {
       return fallback
     }

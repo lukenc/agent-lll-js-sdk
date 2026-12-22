@@ -7,12 +7,15 @@
  */
 
 import { formatToolsForOpenAI } from './tool.js'
-import { sliceWithoutOrphanTools } from './memory.js'
 import { BASE_TOOLS } from './tool-filter.js'
-// 计价的家在 memory-policy.js —— 依赖方向要求它在下层（本模块已依赖它，
-// 反过来会成环）。两处必须共用同一份实现：预算判断与裁剪判断用不同算法，
-// 会出现「预算说超了、裁剪却认为没超」的死角。
-import { ROLE_OVERHEAD, BLOCK_OVERHEAD, estimateMessageTokens } from './memory-policy.js'
+// 计价与 provider-aware 裁剪的家在 memory-policy.js —— 依赖方向要求它在下层。
+// 预算判断与裁剪判断必须共用同一份消息计价实现。
+import {
+  ROLE_OVERHEAD,
+  BLOCK_OVERHEAD,
+  estimateMessageTokens,
+  sliceWithRetentionBindings,
+} from './memory-policy.js'
 
 const CHARS_PER_TOKEN = 4
 
@@ -48,6 +51,7 @@ export function defaultTokenBudget() {
  * @property {import('./tool.js').ToolDef[]} [filteredTools]
  * @property {TokenBudget} [tokenBudget]
  * @property {{ imageTokens(part: object): number }} [imagePricing] - 图片计价；缺省用 mimo 公式
+ * @property {(protocol: string) => object} [resolveAdapter] - ProviderState retention hook resolver
  */
 
 /**
@@ -63,9 +67,10 @@ export function defaultTokenBudget() {
  */
 
 export class ContextManager {
-  constructor() {
+  constructor({ resolveAdapter } = {}) {
     /** @type {import('./knowledge-base.js').KnowledgeBase|null} */
     this.knowledgeBase = null
+    this.resolveAdapter = resolveAdapter
   }
 
   /**
@@ -116,12 +121,22 @@ export class ContextManager {
       // 3b. 裁剪对话历史
       const remaining = budget.totalTokens - sysTokens - knowledgeTokens - toolsTokens
       if (historyTokens > remaining && remaining > 0) {
-        historyMessages = trimHistory(historyMessages, remaining, imagePricing)
+        historyMessages = trimHistory(
+          historyMessages,
+          remaining,
+          imagePricing,
+          request.resolveAdapter ?? this.resolveAdapter,
+        )
         historyTokens = sumMessageTokens(historyMessages, imagePricing)
       } else if (remaining <= 0) {
         // 连一点余量都没有：仍然走 trimHistory 的保底路径保住最后一条，
         // 而不是清空。空历史意味着模型看不到用户刚说的话。
-        historyMessages = trimHistory(historyMessages, 0, imagePricing)
+        historyMessages = trimHistory(
+          historyMessages,
+          0,
+          imagePricing,
+          request.resolveAdapter ?? this.resolveAdapter,
+        )
         historyTokens = sumMessageTokens(historyMessages, imagePricing)
       }
 
@@ -323,7 +338,7 @@ function trimTools(tools, budgetTokens) {
  * 注意：当成功纳入父 assistant 时，结果可能超出 `budgetTokens`——这是
  * 为了保 OpenAI 协议有效性而做的折中，优先级高于严格预算。
  */
-function trimHistory(messages, budgetTokens, imagePricing) {
+function trimHistory(messages, budgetTokens, imagePricing, resolveAdapter) {
   let cutIndex = messages.length
   let tokens = 0
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -339,12 +354,15 @@ function trimHistory(messages, budgetTokens, imagePricing) {
   //
   // 加上结构开销后单条消息最低就要 8 tokens（BLOCK+ROLE），预算被配得极小时
   // 上面的循环会一条都留不下 —— 模型连用户刚说的那句话都看不到，这比略微
-  // 超预算糟糕得多。与 `sliceWithoutOrphanTools` 已有的取舍同源：保住请求的
-  // 有效性优先于严格守住预算。
+  // 超预算糟糕得多。与 provider/tool 成组裁剪的取舍同源：保住请求有效性
+  // 优先于严格守住预算。
   if (cutIndex >= messages.length && messages.length > 0) {
     cutIndex = messages.length - 1
   }
 
   if (cutIndex >= messages.length) return []
-  return sliceWithoutOrphanTools(messages, cutIndex)
+  return sliceWithRetentionBindings(messages, cutIndex, {
+    resolveAdapter,
+    withinBudget: retained => sumMessageTokens(retained, imagePricing) <= budgetTokens,
+  })
 }

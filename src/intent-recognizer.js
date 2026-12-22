@@ -2,14 +2,21 @@
  * IntentRecognizer — 意图识别引擎（sidecar LLM 调用）
  * 对应 Java 框架的 fc.runtime.IntentRecognizer
  *
- * 以独立 LLM 调用分析用户请求的清晰度、复杂度，
- * 输出工具过滤建议和推荐执行策略。
+ * 以独立、协议中立的 ModelRequest 调用分析用户请求的清晰度、复杂度，
+ * 只消费 normalized text result，输出工具过滤建议和推荐执行策略。
  * 失败时返回 defaultResult()，不阻塞主流程。
  */
 
-import { syncChat } from './llm-client.js'
+import { invokeModel } from './llm-client.js'
+import { createModelRequestFromMessages } from './model-io/model-request.js'
+import { OPENAI_CHAT_COMPLETIONS_PROTOCOL } from './protocols/index.js'
 import { childContext } from './telemetry.js'
 import { contentText } from './content/parts.js'
+
+const DEFAULT_SIDECAR_TARGET = Object.freeze({
+  protocol: OPENAI_CHAT_COMPLETIONS_PROTOCOL,
+  protocolOptions: Object.freeze({}),
+})
 
 /**
  * @typedef {object} IntentResult
@@ -71,11 +78,15 @@ export class IntentRecognizer {
    * @param {string} opts.url - LLM API endpoint
    * @param {string} opts.apiKey - API key
    * @param {string} [opts.model='gpt-4'] - 用于意图分析的模型
+   * @param {{protocol:string,protocolOptions:object}} [opts.target] - sidecar ProtocolTarget
    */
-  constructor({ url, apiKey, model }) {
+  constructor({ url, apiKey, model, target }) {
     this.url = url
     this.apiKey = apiKey
     this.model = model ?? 'gpt-4'
+    this.target = target ?? DEFAULT_SIDECAR_TARGET
+    // 测试注入口；生产默认走协议中立 invokeModel。
+    this._invokeModel = invokeModel
   }
 
   /**
@@ -92,7 +103,7 @@ export class IntentRecognizer {
    *   控制 sidecar 调用规模。超过则保留最近的 N 条。
    * @param {AbortSignal} [opts.signal]
    * @param {object} [opts.telemetry] - 父级（per-run root）`TelemetryContext`。
-   *   存在时会派生 `'agent.intent'` 子上下文并透传给 `syncChat`，使本次 LLM
+   *   存在时会派生 `'agent.intent'` 子上下文并透传给 `invokeModel`，使本次 LLM
    *   调用作为 `llm.call` 事件挂在会话 root span 下。缺省时退化为 no-op。
    * @returns {Promise<IntentResult>}
    */
@@ -121,24 +132,26 @@ export class IntentRecognizer {
         contextHistory = contextHistory.slice(-maxHistoryMessages)
       }
 
-      const body = {
+      const messages = [
+        { role: 'system', content: systemPrompt },
+        ...contextHistory,
+        { role: 'user', content: userMessage },
+      ]
+      const request = createModelRequestFromMessages({
         model: this.model,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          ...contextHistory,
-          { role: 'user', content: userMessage },
-        ],
-        temperature: 0.3,
-      }
+        messages,
+        generation: { temperature: 0.3 },
+        target: this.target,
+      })
 
-      const response = await syncChat({
-        url: this.url,
-        apiKey: this.apiKey,
-        body,
+      const result = await this._invokeModel({
+        endpoint: { url: this.url, apiKey: this.apiKey },
+        target: this.target,
+        request,
         signal,
         telemetry: { ctx: childContext(telemetry, 'agent.intent') },
       })
-      return parseIntentResponse(response)
+      return parseIntentText(result.text)
     } catch (e) {
       console.warn('[IntentRecognizer] Failed, using default:', e.message)
       return defaultIntentResult()
@@ -148,11 +161,10 @@ export class IntentRecognizer {
 
 /**
  * 解析 LLM 响应为 IntentResult
- * @param {object} response - OpenAI 格式响应
+ * @param {string} text - normalized model result text
  * @returns {IntentResult}
  */
-function parseIntentResponse(response) {
-  const text = response?.choices?.[0]?.message?.content ?? ''
+function parseIntentText(text) {
   if (!text) return defaultIntentResult()
 
   try {

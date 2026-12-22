@@ -95,7 +95,7 @@ test('filter triggers only above threshold and narrows the listing', async () =>
     filter: { threshold: 3, topK: 2 },
   })
   await agent.loadSkills()
-  agent._skillFilter._syncChat = async () => ({ choices: [{ message: { content: '["s-2","s-0"]' } }] })
+  agent._skillFilter._invokeModel = async () => ({ text: '["s-2","s-0"]' })
   // 模拟 _runPipeline 的过滤步骤
   const all = agent.skills.list().filter(s => !s.disableModelInvocation)
   assert.ok(all.length > 3)

@@ -11,8 +11,9 @@
  * - `field === 'event'` → 设置当前 block 的事件类型。
  * - `field === 'data'` → 累积 data 行;最终 emit 的 `data` 字段为所有 data 行
  *   以 `'\n'` 拼接的结果。
- * - 其它已知字段(`id` / `retry`)与未知字段一律忽略 —— 本 parser 不维护 last-event-id,
- *   也不处理 retry 策略;MCP 场景不需要这些。
+ * - `id` 字段:记入事件的 `id`,并更新 `parser.lastEventId`(Streamable HTTP 断点续传要用
+ *   `Last-Event-ID` 回放);`retry` 字段:十进制毫秒数,更新 `parser.retryMs`(服务端建议的
+ *   重连间隔,2025-11-25 的 SSE 轮询断流依赖它)。未知字段忽略。
  * - 行终止符接受 `\r\n` / `\n` / `\r` 三种;`\r` 可能跨 chunk 拆到两次 `push` 里,
  *   本实现对此做了显式缓冲处理(见 `push` 实现注释)。
  *
@@ -87,6 +88,10 @@ export function createSseParser() {
   let currentData = []
   // 当前 block 是否已出现过至少一个 `data:` 字段 —— 决定是否 dispatch。
   let hasData = false
+  /** 当前 block 的 `id:` 值;dispatch 后清空(跨事件保留的是 state.lastEventId). */
+  let currentId = undefined
+  /** 对外可读的流级状态:最近一次 id 与服务端建议的重连间隔. */
+  const state = { lastEventId: undefined, retryMs: undefined }
 
   // 事件队列:push 过程中产生的事件放这里,等 events 消费者异步读取。
   /** @type {Array<{ event?: string, data: string }>} */
@@ -104,15 +109,17 @@ export function createSseParser() {
    */
   function dispatchEvent() {
     if (hasData) {
-      /** @type {{ event?: string, data: string }} */
+      /** @type {{ event?: string, data: string, id?: string }} */
       const evt = { data: currentData.join('\n') }
       if (currentEvent !== undefined) evt.event = currentEvent
+      if (currentId !== undefined) evt.id = currentId
       queue.push(evt)
       // 唤醒一个等待中的消费者(若有)。多消费者场景不做额外协调。
       const waiter = waiters.shift()
       if (waiter) waiter()
     }
     currentEvent = undefined
+    currentId = undefined
     currentData = []
     hasData = false
   }
@@ -150,8 +157,16 @@ export function createSseParser() {
     } else if (field === 'data') {
       currentData.push(value)
       hasData = true
+    } else if (field === 'id') {
+      // 规范:含 NUL 的 id 忽略。lastEventId 跨事件保留,直到下一次 id 覆盖。
+      if (value.indexOf('\u0000') === -1) {
+        currentId = value
+        state.lastEventId = value
+      }
+    } else if (field === 'retry') {
+      if (/^\d+$/.test(value)) state.retryMs = Number(value)
     }
-    // 'id' / 'retry' / 未知字段:忽略。
+    // 未知字段:忽略。
   }
 
   /**
@@ -232,5 +247,13 @@ export function createSseParser() {
     },
   }
 
-  return { push, events, close }
+  return {
+    push,
+    events,
+    close,
+    /** 最近一次收到的事件 id(断点续传时放进 `Last-Event-ID`). */
+    get lastEventId() { return state.lastEventId },
+    /** 服务端通过 `retry:` 建议的重连间隔(毫秒),未收到为 undefined. */
+    get retryMs() { return state.retryMs },
+  }
 }

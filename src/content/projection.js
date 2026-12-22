@@ -9,6 +9,7 @@
  */
 
 import { UnsupportedContentError } from './errors.js'
+import { assertProviderRetentionRewriteAllowed } from '../model-io/provider-state.js'
 import { imageMeta, describeImage } from './image-meta.js'
 import { hasImage, imageParts, partsText } from './parts.js'
 
@@ -96,16 +97,38 @@ function replaceOldestImages(messages, count, placeholder) {
   })
 }
 
+function rewrittenImageMessageIndexes(messages, count) {
+  const indexes = []
+  let remaining = count
+  for (let i = 0; i < messages.length && remaining > 0; i++) {
+    const n = imageParts(messages[i]?.content).length
+    if (n === 0) continue
+    indexes.push(i)
+    remaining -= Math.min(remaining, n)
+  }
+  return indexes
+}
+
 /**
  * @param {object[]} messages
- * @param {{ vision?: boolean, imageLimits?: object }} opts
+ * @param {{ vision?: boolean, imageLimits?: object, resolveAdapter?: (protocol: string) => object }} opts
  * @returns {object[]} 无变化时为同一引用
  */
-export function projectHistoryImages(messages, { vision, imageLimits = DEFAULT_IMAGE_LIMITS } = {}) {
+export function projectHistoryImages(messages, {
+  vision,
+  imageLimits = DEFAULT_IMAGE_LIMITS,
+  resolveAdapter,
+} = {}) {
   if (!Array.isArray(messages) || !messages.some(m => hasImage(m?.content))) return messages
   // 兜底：正常流程被入口与工具两道闸挡住走不到这里。选投影而非抛错 —— 否则一张旧图
-  // 就能让会话永久不可用。
+  // 就能让会话永久不可用。Provider-bound prefix 是例外：改写它会破坏 replay 完整性，
+  // 必须在出站前报告冲突，而不是静默替换。
   if (vision !== true) {
+    assertProviderRetentionRewriteAllowed({
+      entries: messages,
+      changedIndexes: rewrittenImageMessageIndexes(messages, Infinity),
+      resolveAdapter,
+    })
     return replaceOldestImages(messages, Infinity, meta => `[image omitted: model accepts text only; ${describeImage(meta)}]`)
   }
   const lengths = []
@@ -115,6 +138,11 @@ export function projectHistoryImages(messages, { vision, imageLimits = DEFAULT_I
   // 绝不能在携带它的那次请求里被换成占位。图按顺序排列，封顶后的前缀碰不到本轮。
   const count = Math.min(offloadedPrefixCount(lengths, imageLimits), oldImageCount(messages))
   if (count === 0) return messages
+  assertProviderRetentionRewriteAllowed({
+    entries: messages,
+    changedIndexes: rewrittenImageMessageIndexes(messages, count),
+    resolveAdapter,
+  })
   return replaceOldestImages(messages, count, meta => `[image omitted to fit request image limits; ${describeImage(meta)}]`)
 }
 

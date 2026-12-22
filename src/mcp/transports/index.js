@@ -41,6 +41,9 @@ export const RESERVED_NAMES = Object.freeze(new Set([
   'http',
   'streamable-http',
   'sse',
+  // 'auto' 不是一个注册的传输,而是 createMCPClient 的"先试 Streamable HTTP、再退回 SSE"
+  // 模式;保留它,避免用户注册的同名传输被静默遮蔽。
+  'auto',
 ]))
 
 /**

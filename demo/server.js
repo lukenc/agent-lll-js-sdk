@@ -54,14 +54,17 @@
  *   HTTP 服务端不需要在某个请求上下文里 await 一个可能几分钟才有的回答。
  */
 import { createServer } from 'http'
-import { readFile, stat } from 'fs/promises'
+import { readFile, stat, writeFile, mkdir } from 'fs/promises'
 import { existsSync } from 'fs'
-import { resolve, sep } from 'path'
+import { homedir } from 'os'
+import { resolve, sep, dirname } from 'path'
 import { fileURLToPath } from 'url'
 import {
   Agent,
   defineTool,
+  createLlmSamplingHandler,
   createMCPClient,
+  createFileAuthStorage,
   registerBaseTool,
   unregisterBaseTool,
   formatMcpToolSummary,
@@ -73,56 +76,39 @@ import {
 } from '../src/index.js'
 import { createActivityLedger } from './lib/activity.js'
 import { barChartPng } from './lib/png.js'
+import { createMcpHost, sampleMcpReadme } from './lib/mcp-host.js'
+import {
+  buildDemoModelStatus,
+  patchDemoModelConfig,
+  redactDemoContextJson,
+  resolveDemoApiKey,
+  resolveDemoModelConfig,
+  summarizeDemoLlmCall,
+} from './lib/server-model-config.js'
+import { startWorkspaceServer } from './mcp-servers/workspace-server.js'
 
 const PORT = parseInt(process.env.PORT, 10) || 3000
-// 供应商与 Key 的解析 —— 与 examples/subagents.js 同一套。SDK 支持 6 家,只认两个 key
-// 会让 demo 在其余供应商上直接起不来(阿里百炼用 DASHSCOPE_API_KEY)。
-const KEY_BY_PROVIDER = {
-  openai: process.env.OPENAI_API_KEY,
-  deepseek: process.env.DEEPSEEK_API_KEY,
-  qwen: process.env.DASHSCOPE_API_KEY || process.env.QWEN_API_KEY,
-  moonshot: process.env.MOONSHOT_API_KEY,
-  zhipu: process.env.ZHIPU_API_KEY,
-  'x-grok': process.env.XAI_API_KEY || process.env.GROK_API_KEY,
-  xiaomi: process.env.MIMO_API_KEY,
-}
-const DEFAULT_MODEL_BY_PROVIDER = {
-  openai: 'gpt-4',
-  deepseek: 'deepseek-chat',
-  qwen: 'qwen-plus',
-  moonshot: 'moonshot-v1-8k',
-  zhipu: 'glm-4',
-  'x-grok': 'grok-2-latest',
-  xiaomi: 'mimo-v2.5',
-}
-const PROVIDER = process.env.PROVIDER
-  || Object.keys(KEY_BY_PROVIDER).find(p => KEY_BY_PROVIDER[p])
-  || 'openai'
-// 显式 PROVIDER 时也允许用通用的 LLM_API_KEY 传 key。
-const API_KEY = KEY_BY_PROVIDER[PROVIDER] || process.env.LLM_API_KEY
-const MODEL = process.env.MODEL || DEFAULT_MODEL_BY_PROVIDER[PROVIDER] || 'gpt-4'
-// 自定义 API 端点(OpenAI 兼容的代理/聚合服务);不设则用 provider 注册表里的默认地址。
-const LLM_URL = process.env.LLM_URL || undefined
 
-// 多模态：模型能看图时设 VISION=1。关闭时带图的用户消息会被 SDK 在入口拒绝，
-// 工具返回的图以 unsupported_content 工具级失败 —— 这是 SDK 对非视觉模型的约定。
-const VISION = process.env.VISION === '1' || process.env.VISION === 'true'
+// 模型端点与线协议是两条独立配置轴。PROTOCOL/LLM_PROTOCOL 不设时恒为
+// openai-chat-completions，即使 PROVIDER=anthropic；凭据按 provider 从服务端环境读取，
+// 从不进入公开状态或 telemetry。Anthropic 还支持 ANTHROPIC_MODEL/URL/VERSION/BETA/
+// THINKING/EFFORT/MAX_TOKENS/VISION，通用项仍可用 MODEL/LLM_URL 等既有变量覆盖。
+let currentModelConfig = resolveDemoModelConfig(process.env)
+let currentApiKey = resolveDemoApiKey(process.env, currentModelConfig.provider)
 
 // 上下文控制（docs/design/context-control.md）。不设 CONTEXT_WINDOW 时窗口查 SDK 的模型注册表，
 // 查不到回退 128000。演示压缩时用小窗口：CONTEXT_WINDOW=24000 CONTEXT_THRESHOLD=9000 CONTEXT_RETAIN=1500
 // （阈值要明显高于「系统提示 + 工具」的固定开销，本 demo 约 6000 token）。
 // CONTEXT_THRESHOLD 含小数点按比例（0.8），否则按绝对 token 数；CONTEXT_COMPACTION=0 关闭摘要（只裁剪）。
-// CONTEXT_MAX_OUTPUT 设了才会作为 max_tokens 发给供应商。
+// 输出上限来自 CONTEXT_MAX_OUTPUT / MAX_OUTPUT_TOKENS；Anthropic 协议还认 ANTHROPIC_MAX_TOKENS。
 const CONTEXT_WINDOW = process.env.CONTEXT_WINDOW ? Number(process.env.CONTEXT_WINDOW) : undefined
-const CONTEXT_MAX_OUTPUT = process.env.CONTEXT_MAX_OUTPUT ? Number(process.env.CONTEXT_MAX_OUTPUT) : undefined
 const CONTEXT_THRESHOLD = process.env.CONTEXT_THRESHOLD || ''
 const CONTEXT_COMPACTION = process.env.CONTEXT_COMPACTION !== '0' && process.env.CONTEXT_COMPACTION !== 'false'
 // 摘要后原样保留的最近尾巴（token）。默认是 messageBudget 的 16%；小窗口演示里系统提示 + 工具
 // 已占去大半阈值，默认尾巴会把整段历史都「保留」下来，压缩无物可压，所以演示时要调小。
 const CONTEXT_RETAIN = process.env.CONTEXT_RETAIN ? Number(process.env.CONTEXT_RETAIN) : undefined
-const CONTEXT_OPTS = {
+const CONTEXT_BASE_OPTS = {
   ...(CONTEXT_WINDOW ? { contextWindow: CONTEXT_WINDOW } : {}),
-  ...(CONTEXT_MAX_OUTPUT ? { maxOutputTokens: CONTEXT_MAX_OUTPUT } : {}),
   compaction: !CONTEXT_COMPACTION
     ? false
     : {
@@ -133,6 +119,15 @@ const CONTEXT_OPTS = {
           : {}),
       ...(CONTEXT_RETAIN !== undefined ? { retainTokens: CONTEXT_RETAIN } : {}),
     },
+}
+
+function contextOptionsFor(config) {
+  return {
+    ...CONTEXT_BASE_OPTS,
+    ...(config.maxOutputTokens !== undefined
+      ? { maxOutputTokens: config.maxOutputTokens }
+      : {}),
+  }
 }
 
 // MCP 集成 —— 可选。未设置 MCP_SERVER_CMD 时完全跳过,向后兼容。
@@ -227,11 +222,97 @@ const MCP_PRESETS = [
   },
 ]
 
-if (!API_KEY) {
-  console.warn('提示: 未设置 OPENAI_API_KEY 或 DEEPSEEK_API_KEY。')
+// ==================== 贴配置即接入(mcpServers)+ OAuth(MCPManager) ====================
+//
+// 浏览器面板把 MCP Server README 里的 mcpServers 配置贴进来,服务端交给一个**跨 Agent
+// 重建存活**的 MCPManager:切策略 / 新会话只重建 Agent,token 与连接都保留。
+// 远端需要 OAuth 的服务端,授权回调走 /mcp-oauth/callback(redirect_uri 在 listen 之后
+// 才知道,所以托管层允许后填)。
+const MCP_WORKSPACE =
+  process.env.MCP_WORKSPACE === '1'
+  || Boolean(process.env.MCP_WORKSPACE_AUTH)
+// 要看 OAuth 演出时:`MCP_WORKSPACE=1 MCP_WORKSPACE_AUTH=1 node demo/server.js`,
+// 面板里「填入示例」会带上带鉴权的云端服务端;授权链接直接在页面里点。
+const MCP_SAMPLE_INCLUDE_CLOUD = process.env.MCP_SAMPLE_CLOUD === '1' || Boolean(process.env.MCP_WORKSPACE_AUTH)
+
+let workspaceServer = null
+if (MCP_WORKSPACE) {
+  workspaceServer = await startWorkspaceServer({
+    port: process.env.MCP_WORKSPACE_PORT ? Number(process.env.MCP_WORKSPACE_PORT) : 0,
+    auth: Boolean(process.env.MCP_WORKSPACE_AUTH),
+    allowInsecureCimd: true,
+    log: (line) => { if (process.env.MCP_WORKSPACE_LOG === '1') console.log(`[workspace-mcp] ${line}`) },
+  })
+  console.log(`[mcp] 示例服务端（团队知识库）: ${workspaceServer.url}`)
+}
+
+// 服务端 sampling:借用服务端 Agent 自己的模型。Agent 可能在以后才创建 / 被重建,
+// 所以每次现读 agent 的端点与 key,而不是在构造时绑死。
+const samplingHandler = Object.assign(async (params, ctx) => {
+  if (!agent) throw Object.assign(new Error('no model configured for sampling'), { code: -32603 })
+  const handler = createLlmSamplingHandler({
+    url: agent.url,
+    apiKey: agent.apiKey,
+    model: agent.simpleModel ?? agent.model,
+    target: agent.mainTarget,
+  })
+  return handler(params, ctx)
+}, { supportsTools: true })
+
+// 持久化：贴进来的服务端配置与 OAuth 凭据重启后自动恢复。两个文件都可能含凭据
+// （贴进来的配置经常直接带 bearer token），所以默认放在用户目录下，不放进仓库目录。
+//   MCP_CONFIG_FILE  服务端配置（exportServers 的输出，可再 importServers 回去）
+//   MCP_AUTH_FILE    OAuth token / 动态注册结果 / PKCE 临时值（0600）
+const DEMO_STATE_DIR = resolve(homedir(), '.lll-web-agent', 'demo')
+const MCP_CONFIG_FILE = process.env.MCP_CONFIG_FILE || resolve(DEMO_STATE_DIR, 'mcp-servers.json')
+const MCP_AUTH_FILE = process.env.MCP_AUTH_FILE || resolve(DEMO_STATE_DIR, 'mcp-auth.json')
+/** 本 demo 自己贴进来、需要跨重启保留的服务端名（预设挂载如 workspace 不在此列）。 */
+const persistedServers = new Set()
+
+const mcpHost = createMcpHost({
+  sampling: samplingHandler,
+  roots: [resolve('.')],
+  authStorage: createFileAuthStorage(MCP_AUTH_FILE),
+})
+
+/** 把本 demo 接管的服务端写成宿主的设置文件（配置持久化归宿主，SDK 只提供导出）。 */
+async function saveMcpConfig() {
+  const config = mcpHost.manager.exportServers({ only: [...persistedServers] })
+  await mkdir(dirname(MCP_CONFIG_FILE), { recursive: true })
+  // 0600：配置里的 headers / env 可能直接带 token。
+  await writeFile(MCP_CONFIG_FILE, `${JSON.stringify(config, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+}
+
+/** 启动时把上次贴进来的配置读回来；token 由 MCP_AUTH_FILE 直接复用，不需要重新授权。 */
+async function loadMcpConfig() {
+  let raw
+  try {
+    raw = await readFile(MCP_CONFIG_FILE, 'utf8')
+  } catch (err) {
+    if (err?.code !== 'ENOENT') console.warn('[mcp] 读取持久化配置失败:', err.message)
+    return
+  }
+  try {
+    const config = JSON.parse(raw)
+    const names = Object.keys(config?.mcpServers ?? {})
+    if (names.length === 0) return
+    mcpHost.manager.addServers(config)
+    for (const n of names) persistedServers.add(n)
+    console.log(`[mcp] 从 ${MCP_CONFIG_FILE} 恢复 ${names.length} 个服务端（凭据存储: ${MCP_AUTH_FILE}）`)
+    // 连接推迟到回调地址就绪之后（见 startServer 里的 setRedirectUrl）：
+    // 否则需要重新授权的服务端会因缺 redirectUrl 直接落成 failed。
+  } catch (err) {
+    console.warn('[mcp] 持久化配置无法解析，已忽略:', err.message)
+  }
+}
+await loadMcpConfig()
+
+if (!currentApiKey) {
+  console.warn(`提示: provider=${currentModelConfig.provider} 没有可用的服务端 API Key。`)
   console.warn('  • /browser 模式(浏览器端 Agent)不受影响 — LLM key 在浏览器页面里填')
   console.warn('  • / 模式(服务端 Agent)的 /chat 接口将无法使用')
-  console.warn('  设置方式: OPENAI_API_KEY=sk-xxx node demo/server.js')
+  console.warn('  OpenAI: OPENAI_API_KEY=sk-xxx node demo/server.js')
+  console.warn('  Anthropic: PROVIDER=anthropic PROTOCOL=anthropic-messages ANTHROPIC_API_KEY=... ANTHROPIC_MODEL=... node demo/server.js')
   console.warn('  阿里百炼: PROVIDER=qwen DASHSCOPE_API_KEY=sk-xxx node demo/server.js')
 }
 
@@ -566,14 +647,18 @@ const activityLedger = createActivityLedger()
 // 默认关闭,保持与既有 demo 行为一致。
 const ENABLE_DYNAMIC_MCP = process.env.DYNAMIC_MCP === '1' || process.env.DYNAMIC_MCP === 'true'
 
-function createAgent(strategy) {
+function createAgent(strategy, config = currentModelConfig, apiKey = currentApiKey) {
   currentStrategy = strategy || 'react'
-  if (!API_KEY) return null  // browser 模式不需要服务端 agent
+  if (!apiKey) return null  // browser 模式不需要服务端 agent
   const created = new Agent({
-    provider: PROVIDER,
-    url: LLM_URL,
-    apiKey: API_KEY,
-    model: MODEL,
+    provider: config.provider,
+    protocol: config.protocol,
+    url: config.url,
+    apiKey,
+    model: config.model,
+    anthropicVersion: config.anthropicVersion,
+    ...(config.anthropicBeta ? { anthropicBeta: config.anthropicBeta } : {}),
+    ...(config.anthropicThinking ? { anthropicThinking: config.anthropicThinking } : {}),
     // fast 别名的来源:subagent 的 `model: 'fast'` 解析到 simpleModel/simpleApiKey/simpleUrl 这三件套。
     simpleModel: process.env.SIMPLE_MODEL || undefined,
     systemPrompt: '你是一个有用的助手,可以查询时间、做数学计算、读项目笔记,并可使用当前已挂载的 MCP 工具'
@@ -593,13 +678,19 @@ function createAgent(strategy) {
         ? '。工具输出过大时会被自动转存,你只会看到头尾摘要和一个 spill:// 地址;'
           + '需要细节时先用 spill_search 搜关键词定位,再用 spill_read 按 offset 精读,不要从头顺序读'
         : '')
-      + (VISION ? '。用户可能发来图片,请结合图片作答;需要看销售图表时调用 render_sales_chart' : '')
+      + (config.vision ? '。用户可能发来图片,请结合图片作答;需要看销售图表时调用 render_sales_chart' : '')
       + '。请用中文回答。',
     // getDemoLocalTools()：get_current_time / calculate / (skills 启用时) read_file，
     // 加 subagent 演示素材 read_note、spill 演示用的 read_build_log 与图表工具。
     tools: [...getDemoLocalTools(), ...getAllMcpTools()],
+    // 贴配置 / 面板挂载的服务端都归这个共享管理器;传 MCPManager 时 Agent 只订阅、
+    // 不拥有 —— 切策略重建 Agent 不会断开连接、也不会丢掉 OAuth 授权。
+    mcpServers: mcpHost.manager,
+    mcp: { instructions: true, resourceTools: true, asBaseTools: true },
     strategy: currentStrategy,
-    vision: VISION,
+    // 只发给主模型（ReAct 与 plan_and_execute 的每次调用；同模型的 subagent 继承）。
+    reasoningEffort: config.reasoningEffort ?? undefined,
+    vision: config.vision,
     // 启用后,Agent 工具集会多一个 load_mcp_server 元工具,LLM 可自主加载 MCP 服务器;
     // 连接/关闭超时沿用默认 30s/5s。运行时加载的客户端由 Agent 持有,reset()/
     // closeMCPClients() 时统一关闭。未启用时行为不变(向后兼容)。
@@ -629,7 +720,7 @@ function createAgent(strategy) {
     // 上下文控制：窗口 / 压缩阈值 / 输出预留。SDK 默认开启，裁剪目标是
     // messageBudget（窗口 − 输出预留），首轮总是走 ContextManager，usage 锚定照常可见。
     // 不再显式传 tokenBudget —— 那会把裁剪目标钉死在 120000，盖过小窗口演示。
-    context: CONTEXT_OPTS,
+    context: contextOptionsFor(config),
     // Spill：单条工具结果超过上限时转存，模型侧只留头尾摘要 + 取回地址。
     // 未配置（SPILL=0）时 agent._spill 恒为 null，工具结果逐字节与从前一致。
     // Node 侧默认落临时文件目录；spill_read 工具自动注入并注册为基础工具。
@@ -659,13 +750,6 @@ function createAgent(strategy) {
 
 let agent = createAgent('react')
 
-/** 上下文面板只需要"这里有张图"；把 data URL 缩成占位，免得每轮把 base64 往返三遍（all/visible/model）。 */
-function elideDataUrls(key, value) {
-  return key === 'url' && typeof value === 'string' && value.startsWith('data:')
-    ? `data:…(${value.length} chars)`
-    : value
-}
-
 async function buildContextSnapshot(agent) {
   if (!agent) {
     return {
@@ -694,6 +778,7 @@ async function buildContextSnapshot(agent) {
  * 返回解绑函数。
  */
 function pipeTelemetry(agent, res) {
+  if (!agent) return () => {}
   const types = [
     'session.start', 'session.end', 'round.start', 'round.end', 'llm.call', 'tool.call',
     // 上下文组装：带 tokenConfidence（usage / estimated）与各区段计价。
@@ -715,7 +800,13 @@ function pipeTelemetry(agent, res) {
       // 包装一层 `type: 'telemetry'`，避免和已有 stream 事件（delta / tool_start 等）
       // 的 type 空间冲突；前端通过 `event.type === 'telemetry'` 识别。
       try {
-        res.write(`data: ${JSON.stringify({ type: 'telemetry', name: t, payload })}\n\n`)
+        const event = {
+          type: 'telemetry',
+          name: t,
+          payload,
+          ...(t === 'llm.call' ? { modelCall: summarizeDemoLlmCall(payload) } : {}),
+        }
+        res.write(`data: ${JSON.stringify(event)}\n\n`)
       } catch (_) { /* connection closed */ }
     }
     agent.on(t, fn)
@@ -789,6 +880,18 @@ const server = createServer(async (req, res) => {
     return
   }
 
+  // Browser demo helper is a credential-free classic script so browser.html remains usable
+  // both through this server and directly via file:// during local UI work.
+  if (req.method === 'GET' && req.url === '/lib/browser-model-config.js') {
+    const js = await readFile(new URL('./lib/browser-model-config.js', import.meta.url), 'utf-8')
+    res.writeHead(200, {
+      'Content-Type': 'application/javascript; charset=utf-8',
+      'Cache-Control': 'no-store',
+    })
+    res.end(js)
+    return
+  }
+
   // 浏览器端 Demo 用的 IIFE bundle
   if (req.method === 'GET' && req.url === '/bundle.js') {
     try {
@@ -819,7 +922,9 @@ const server = createServer(async (req, res) => {
     })
 
     // 订阅遥测事件并转发到 SSE。`unsubscribe` 在 finally 中调用以避免跨请求泄漏。
+    // MCP 的进度 / 日志 / 交互请求(填表、确认、授权)也走这条流。
     const unsubscribe = pipeTelemetry(agent, res)
+    const detachMcp = mcpHost.attach(res)
 
     try {
       if (followup) {
@@ -833,9 +938,11 @@ const server = createServer(async (req, res) => {
       // 把本次运行的聚合指标一起下发，前端可以直接渲染。
       const lastRun = agent.getLastRunMetrics()
       const session = agent.getSessionMetrics()
-      res.write(`data: ${JSON.stringify({ type: 'metrics', lastRun, session })}\n\n`)
+      const modelStatus = buildDemoModelStatus(currentModelConfig, agent)
+      res.write(`data: ${JSON.stringify({ type: 'metrics', lastRun, session, modelStatus })}\n\n`)
+      res.write(`data: ${JSON.stringify({ type: 'model_status', modelStatus })}\n\n`)
       const context = await buildContextSnapshot(agent)
-      res.write(`data: ${JSON.stringify({ type: 'context', context }, elideDataUrls)}\n\n`)
+      res.write(`data: ${JSON.stringify({ type: 'context', context }, redactDemoContextJson)}\n\n`)
       // 一轮结束时再补一份 subagent 快照 —— 后台 agent 可能在这一轮里刚 settle,
       // 面板不该停在最后一次轮询看到的中间态。
       const subagents = await buildSubagentSnapshot(agent)
@@ -844,6 +951,7 @@ const server = createServer(async (req, res) => {
       res.write(`data: ${JSON.stringify({ type: 'error', message: err.message })}\n\n`)
     } finally {
       unsubscribe()
+      detachMcp()
       chatting = false
     }
     res.write('data: [DONE]\n\n')
@@ -855,7 +963,7 @@ const server = createServer(async (req, res) => {
   if (req.method === 'GET' && req.url === '/context') {
     const context = await buildContextSnapshot(agent)
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
-    res.end(JSON.stringify(context, elideDataUrls))
+    res.end(JSON.stringify(context, redactDemoContextJson))
     return
   }
 
@@ -900,18 +1008,18 @@ const server = createServer(async (req, res) => {
 
   // 重置会话
   if (req.method === 'POST' && req.url === '/reset') {
-    agent.reset()
+    agent?.reset()
     // 重建 Agent,而不是只 reset()。`reset()` 会取消在跑的 subagent,但 AgentRegistry
     // 按 `retainCompleted` 保留已完成的 handle(这是设计:`send_message` 还能唤醒它们),
     // 所以只 reset 的话"新会话"面板里会挂着上一轮那批 agent。对一个叫"新会话"的按钮来说
-    // 那是假象。
+    // 那是假象。共享 MCPManager 不随 Agent 重建，连接、OAuth token 与持久化配置均保留。
     agent = createAgent(currentStrategy)
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
     res.end('{"ok":true}')
     return
   }
 
-  // 切换执行策略
+  // 切换执行策略。模型配置与共享 MCPManager 保持不变。
   if (req.method === 'POST' && req.url === '/strategy') {
     let body = ''
     for await (const chunk of req) body += chunk
@@ -923,11 +1031,197 @@ const server = createServer(async (req, res) => {
     return
   }
 
-  // 获取当前策略
+  // 兼容既有页面的扁平字段，同时提供一份严格白名单的模型状态。
   if (req.method === 'GET' && req.url === '/strategy') {
+    const modelStatus = buildDemoModelStatus(currentModelConfig, agent)
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
-    // 模型信息只读展示在页面的设置摘要里；不含 Key。
-    res.end(JSON.stringify({ strategy: currentStrategy, provider: PROVIDER, model: MODEL, vision: VISION, context: agent?.context ?? null }))
+    res.end(JSON.stringify({
+      strategy: currentStrategy,
+      provider: modelStatus.provider,
+      protocol: modelStatus.protocol,
+      model: modelStatus.model,
+      vision: modelStatus.vision,
+      reasoningEffort: modelStatus.reasoningEffort,
+      context: agent?.context ?? null,
+      modelConfig: modelStatus,
+    }))
+    return
+  }
+
+  // 服务端页面的模型配置入口。请求体只接受无凭据字段；API key 始终从服务端
+  // 环境按 provider 选择。应用配置会重建 Agent（清空会话），共享 MCPManager 保持存活。
+  if (req.url === '/model-config' && (req.method === 'GET' || req.method === 'POST')) {
+    res.setHeader('Access-Control-Allow-Origin', '*')
+    if (req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, config: buildDemoModelStatus(currentModelConfig, agent) }))
+      return
+    }
+    if (chatting) {
+      res.writeHead(409, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, error: 'A conversation is already running' }))
+      return
+    }
+    let body = ''
+    for await (const chunk of req) body += chunk
+    try {
+      const parsed = JSON.parse(body || '{}')
+      const patch = parsed.config ?? parsed
+      const nextConfig = patchDemoModelConfig(currentModelConfig, patch)
+      const nextApiKey = resolveDemoApiKey(process.env, nextConfig.provider)
+      if (!nextApiKey) throw new Error(`provider=${nextConfig.provider} 没有配置服务端 API Key`)
+      const replacement = createAgent(currentStrategy, nextConfig, nextApiKey)
+      agent?.reset()
+      currentModelConfig = nextConfig
+      currentApiKey = nextApiKey
+      agent = replacement
+      const config = buildDemoModelStatus(currentModelConfig, agent)
+      console.log(`模型配置: provider=${config.provider}, protocol=${config.protocol}, model=${config.model}`)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, config }))
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, error: err?.message ?? String(err) }))
+    }
+    return
+  }
+
+  // 改思考强度。`agent.reasoningEffort` 每次请求现读，所以不重建 Agent、不清空对话；
+  // 同模型的 subagent 在派生那一刻读父级，之后派出的也跟着变。null / '' = 不发。
+  if (req.method === 'POST' && req.url === '/reasoning') {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    res.setHeader('Access-Control-Allow-Origin', '*')
+    try {
+      const { reasoningEffort } = JSON.parse(body || '{}')
+      currentModelConfig = patchDemoModelConfig(currentModelConfig, { reasoningEffort })
+      if (agent) agent.reasoningEffort = currentModelConfig.reasoningEffort ?? null
+      console.log(`思考强度: ${currentModelConfig.reasoningEffort ?? '(不发送)'}`)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, reasoningEffort: currentModelConfig.reasoningEffort ?? null }))
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, error: err?.message ?? String(err) }))
+    }
+    return
+  }
+
+  // ==================== MCP:贴配置即接入 ====================
+  // 浏览器把 MCP Server README 里的 mcpServers 配置贴到这里(JSON / JSONC / Markdown 都行),
+  // 服务端解析 → 连接 → 工具经 Agent 的订阅自动进入下一轮对话。
+  if (req.method === 'POST' && req.url === '/mcp-config') {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    res.setHeader('Access-Control-Allow-Origin', '*')
+    try {
+      const { config } = JSON.parse(body || '{}')
+      if (typeof config !== 'string' && typeof config !== 'object') throw new Error('config 必填(字符串或对象)')
+      const added = mcpHost.manager.addServers(config)
+      for (const n of added) persistedServers.add(n)
+      await saveMcpConfig()
+      if (agent) {
+        agent._mcpConnectPromise = null // 允许新一轮重新连接新增的服务端
+        await agent.connectMCPServers()
+      } else {
+        await mcpHost.manager.connectAll()
+      }
+      const status = mcpHost.manager.status().filter((s) => added.includes(s.name))
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, added, status, warnings: mcpHost.manager.warnings.slice(-20) }))
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, error: err?.message ?? String(err), variables: err?.variables }))
+    }
+    return
+  }
+
+  // 当前服务端配置（宿主持久化用的导出结果；浏览器端「重新接入」也读它）。
+  if (req.method === 'GET' && req.url === '/mcp-servers') {
+    res.setHeader('Access-Control-Allow-Origin', '*')
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({
+      ok: true,
+      config: mcpHost.manager.exportServers(),
+      persisted: [...persistedServers],
+    }))
+    return
+  }
+
+  // 移除贴配置接入的服务端（body { name }；不传则全部移除）。预设挂载走 /mcp-disconnect。
+  if (req.method === 'POST' && req.url === '/mcp-remove') {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    res.setHeader('Access-Control-Allow-Origin', '*')
+    try {
+      const parsed = JSON.parse(body || '{}')
+      const names = parsed.name ? [parsed.name] : [...mcpHost.manager.serverNames]
+      const removed = []
+      for (const n of names) {
+        if (await mcpHost.manager.removeServer(n)) {
+          removed.push(n)
+          persistedServers.delete(n)
+        }
+      }
+      await saveMcpConfig()
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, removed }))
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, error: err?.message ?? String(err) }))
+    }
+    return
+  }
+
+  // 页面上"填入示例"：返回一段可直接贴的 README 片段。
+  if (req.method === 'GET' && req.url === '/mcp-sample-config') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
+    res.end(JSON.stringify({
+      readme: sampleMcpReadme({ workspaceUrl: MCP_SAMPLE_INCLUDE_CLOUD ? workspaceServer?.url : undefined }),
+      workspaceAvailable: Boolean(workspaceServer),
+    }))
+    return
+  }
+
+  // 需要用户处理的交互：服务端的 elicitation 表单 / URL 链接、破坏性工具的确认。
+  if (req.method === 'GET' && req.url === '/mcp-interactions') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
+    res.end(JSON.stringify({ pending: mcpHost.pending() }))
+    return
+  }
+
+  if (req.method === 'POST' && req.url === '/mcp-respond') {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    res.setHeader('Access-Control-Allow-Origin', '*')
+    try {
+      const { id, approved, action, content } = JSON.parse(body || '{}')
+      const ok = mcpHost.respond(id, { approved, action, content })
+      res.writeHead(ok ? 200 : 409, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok }))
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, error: err?.message ?? String(err) }))
+    }
+    return
+  }
+
+  // OAuth 回调页：redirect_uri 指到这里;按 state 找到发起授权的服务端换 token,
+  // 首次授权会连上,追加授权会唤醒等着的工具调用。
+  if (req.method === 'GET' && req.url.startsWith('/mcp-oauth/callback')) {
+    const url = new URL(req.url, `http://${req.headers.host ?? 'localhost'}`)
+    const ok = !url.searchParams.has('error')
+    res.writeHead(ok ? 200 : 400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+    if (!ok) {
+      res.end('<meta charset="utf-8"><p>没有完成授权，请回到应用重试。</p>')
+      return
+    }
+    try {
+      await mcpHost.manager.handleAuthorizationCallback(url.href)
+      res.end('<meta charset="utf-8"><p>授权完成，可以关闭这个页面回到应用。</p>')
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(`<meta charset="utf-8"><p>授权失败：${String(err?.message ?? err).replace(/[<>&]/g, '')}</p>`)
+    }
     return
   }
 
@@ -955,14 +1249,21 @@ const server = createServer(async (req, res) => {
     const allTools = getAllMcpTools()
     const allSerializedTools = allTools.map((t) => serializeMcpToolForBrowser(t))
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
+    const managed = mcpHost.manager.status()
+    const managedTools = mcpHost.manager.getTools({ approval: false })
+    const allNames = [...allTools.map((t) => t.name), ...managedTools.map((t) => t.name)]
     res.end(JSON.stringify({
-      connected: mcpConnections.size > 0,
+      connected: mcpConnections.size > 0 || managed.some((m) => m.status === 'connected'),
       connections,
-      toolCount: allTools.length,
-      toolNames: allSerializedTools.map((t) => t.name),
-      toolSummaries: allTools.map((t) => formatMcpToolSummary(t)),
+      managed,
+      interactions: mcpHost.pending(),
+      toolCount: allNames.length,
+      toolNames: allNames,
+      toolSummaries: [...allTools, ...managedTools].map((t) => formatMcpToolSummary(t)),
       serverName: connections.length === 1 ? connections[0].name : undefined,
       presets: MCP_PRESETS,
+      oauthCallbackPath: '/mcp-oauth/callback',
+      sampleIncludesCloud: MCP_SAMPLE_INCLUDE_CLOUD,
     }))
     return
   }
@@ -1019,7 +1320,7 @@ const server = createServer(async (req, res) => {
 
   // 浏览器端 MCP 工具代理 —— 返回所有已挂载 server 的工具清单。
   if (req.method === 'GET' && req.url === '/mcp-tools') {
-    const allTools = getAllMcpTools()
+    const allTools = [...getAllMcpTools(), ...mcpHost.manager.getTools({ approval: false })]
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
     res.end(JSON.stringify({
       tools: allTools.map((t) => serializeMcpToolForBrowser(t)),
@@ -1034,7 +1335,9 @@ const server = createServer(async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*')
     try {
       const { name, arguments: args } = JSON.parse(body)
-      const allTools = getAllMcpTools()
+      // 浏览器代理执行走原始工具:确认 / 追加授权只在服务端 Agent 的对话里做,
+      // 浏览器端 Agent 的调用由它自己的 hooks 把关。
+      const allTools = [...getAllMcpTools(), ...mcpHost.manager.getTools({ approval: false })]
       const tool = allTools.find((t) => t.name === name)
       if (!tool) {
         res.writeHead(404, { 'Content-Type': 'application/json' })
@@ -1103,12 +1406,13 @@ const server = createServer(async (req, res) => {
     return
   }
 
-  // 当前会话的累计指标（Session_Metrics）
+  // 当前会话的累计指标（Session_Metrics）与安全模型观测摘要。
   if (req.method === 'GET' && req.url === '/metrics') {
-    const session = agent.getSessionMetrics()
-    const lastRun = agent.getLastRunMetrics()
+    const session = agent?.getSessionMetrics?.() ?? null
+    const lastRun = agent?.getLastRunMetrics?.() ?? null
+    const modelStatus = buildDemoModelStatus(currentModelConfig, agent)
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
-    res.end(JSON.stringify({ lastRun, session }))
+    res.end(JSON.stringify({ lastRun, session, modelStatus }))
     return
   }
 
@@ -1155,12 +1459,23 @@ function startServer(port, retries = 10) {
   })
   server.listen(port, () => {
     const actualPort = server.address().port
+    mcpHost.setRedirectUrl(`http://localhost:${actualPort}/mcp-oauth/callback`)
+    // 持久化恢复的服务端此时才连：OAuth 需要重新授权时，回调地址已经可用。
+    mcpHost.manager.connectAll().catch(() => {})
     console.log(`Demo 运行中: http://localhost:${actualPort}`)
     console.log(`  • 服务端 Agent: http://localhost:${actualPort}/`)
     console.log(`  • 浏览器端 Agent: http://localhost:${actualPort}/browser`)
-    if (PROVIDER && API_KEY) console.log(`供应商: ${PROVIDER}, 模型: ${MODEL}`)
-    console.log(`视觉输入: ${VISION ? '开启' : '关闭（模型能看图时用 VISION=1 开启）'}`)
+    const modelStatus = buildDemoModelStatus(currentModelConfig, agent)
+    if (modelStatus.credentialConfigured) {
+      console.log(`模型: provider=${modelStatus.provider}, protocol=${modelStatus.protocol}, model=${modelStatus.model}`)
+      console.log(`端点: ${modelStatus.url ?? '(未解析)'}`)
+    }
+    console.log(`视觉输入: ${modelStatus.vision ? '开启' : '关闭（模型能看图时用 VISION=1 / ANTHROPIC_VISION=1 开启）'}`)
     console.log(`默认策略: ${currentStrategy}`)
+    console.log(`思考强度: ${modelStatus.reasoningEffort ?? '(不发送，用供应商默认；页面设置里可改，或 REASONING_EFFORT=high)'}`)
+    if (modelStatus.protocol === 'anthropic-messages') {
+      console.log(`Anthropic: version=${modelStatus.anthropic.version}, beta=${modelStatus.anthropic.beta.join(',') || '(无)'}, thinking=${modelStatus.anthropic.thinking?.type ?? '(省略)'}, maxOutputTokens=${modelStatus.maxOutputTokens ?? 4096}`)
+    }
     if (mcpConnections.size > 0) {
       const names = [...mcpConnections.keys()].join(', ')
       console.log(`MCP: 已挂载 ${getAllMcpTools().length} 个工具 (servers: ${names})`)
@@ -1168,6 +1483,8 @@ function startServer(port, retries = 10) {
       console.log(`MCP: 未挂载 (可从浏览器面板一键挂载,或设置 MCP_SERVER_CMD 环境变量)`)
     }
     console.log(`动态 MCP (load_mcp_server 元工具): ${ENABLE_DYNAMIC_MCP ? '已启用 (LLM 可在对话中自主加载)' : '未启用 (设 DYNAMIC_MCP=1 开启)'}`)
+    console.log(`MCP 配置式接入: 浏览器面板里可贴 mcpServers 配置${workspaceServer ? `（示例服务端 ${workspaceServer.url}）` : ''}`)
+    console.log(`MCP 持久化: 配置 ${MCP_CONFIG_FILE}，凭据 ${MCP_AUTH_FILE}（贴进来的服务端与 OAuth 授权重启后自动恢复）`)
     if (ENABLE_SKILLS) {
       const names = skillSource.list().map((d) => d.name).join(', ') || '(空)'
       console.log(`Skills: 已加载 ${skillSource.list().length} 个技能 (${names}),目录: ${SKILLS_DIR}`)
@@ -1196,6 +1513,8 @@ async function shutdown() {
   // 后台 subagent 会跨 chat() 存活,不收尾进程不会自然退出;同时 reject 掉所有
   // 待答提问,避免悬挂的 Promise 卡住退出。
   try { await agent?.closeSubagents?.() } catch { /* ignore */ }
+  try { await mcpHost.close() } catch { /* ignore */ }
+  try { await workspaceServer?.close() } catch { /* ignore */ }
   process.exit(0)
 }
 process.on('SIGINT', shutdown)

@@ -1223,8 +1223,8 @@ describe('Agent telemetry: end-to-end invariants (Task 9.1)', () => {
   // -------------------------------------------------------------------------
 
   it('signal.abort() mid-tool-execution: session.end fires last with ok:false; Run_Metrics.toolCalls contains partial history (Req 5.7, 8.3)', async () => {
-    // Two-tool round: first tool completes cleanly, second tool hangs until
-    // the abort fires, then throws AbortError. Expected:
+    // Three-tool round: first tool completes cleanly, second tool hangs until
+    // the abort fires, and the third must never start. Expected:
     //   - tool 0 emits `tool.call` with ok:true
     //   - tool 1 emits `tool.call` with ok:false, errorKind:'aborted'
     //   - round.end and session.end still fire; session.end.ok === false
@@ -1260,9 +1260,19 @@ describe('Agent telemetry: end-to-end invariants (Task 9.1)', () => {
         return 'never'
       },
     })
+    let afterAbortCalls = 0
+    const afterAbort = defineTool({
+      name: 'after_abort',
+      description: 'Must not run after cancellation',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => {
+        afterAbortCalls++
+        return 'must not run'
+      },
+    })
 
-    // Single round with two tool calls in its response. parseToolCalls
-    // returns them in order; the _reactLoop for-loop runs them sequentially.
+    // Single round with three tool calls in its response. parseToolCalls
+    // returns them in order; cancellation during the second stops the loop.
     const twoToolResponse = {
       model: 'gpt-4o-mini',
       choices: [{
@@ -1271,6 +1281,7 @@ describe('Agent telemetry: end-to-end invariants (Task 9.1)', () => {
           tool_calls: [
             { id: 't0', type: 'function', function: { name: 'fast', arguments: '{}' } },
             { id: 't1', type: 'function', function: { name: 'slow', arguments: '{}' } },
+            { id: 't2', type: 'function', function: { name: 'after_abort', arguments: '{}' } },
           ],
         },
         finish_reason: 'tool_calls',
@@ -1280,7 +1291,7 @@ describe('Agent telemetry: end-to-end invariants (Task 9.1)', () => {
 
     _stubFetchSequence([twoToolResponse])
 
-    const agent = _buildAgent({ tools: [fast, slow], maxRounds: 3 })
+    const agent = _buildAgent({ tools: [fast, slow, afterAbort], maxRounds: 3 })
     const events = _captureAllEvents(agent, ALL_TELEMETRY_TYPES)
 
     await assert.rejects(
@@ -1306,6 +1317,7 @@ describe('Agent telemetry: end-to-end invariants (Task 9.1)', () => {
     assert.strictEqual(sessionEnd.toolCalls[1].name, 'slow')
     assert.strictEqual(sessionEnd.toolCalls[1].ok, false)
     assert.strictEqual(sessionEnd.toolCalls[1].errorKind, 'aborted')
+    assert.strictEqual(afterAbortCalls, 0, 'later tools must not run after signal cancellation')
 
     // Only the successful tool.call counts toward totalToolCalls (Req 8.9).
     assert.strictEqual(sessionEnd.totalToolCalls, 1)

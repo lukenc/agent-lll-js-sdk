@@ -4,7 +4,14 @@ function clonePlain(value) {
   if (value == null || typeof value !== 'object') return value
   if (Array.isArray(value)) return value.map(clonePlain)
   const out = Object.create(Object.getPrototypeOf(value))
-  for (const key of Object.keys(value)) out[key] = clonePlain(value[key])
+  for (const key of Object.keys(value)) {
+    Object.defineProperty(out, key, {
+      value: clonePlain(value[key]),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    })
+  }
   return out
 }
 
